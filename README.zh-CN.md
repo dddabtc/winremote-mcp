@@ -33,6 +33,7 @@ winremote-mcp 可与兼容 MCP 的 AI 代理和客户端配合使用。客户端
 - [OpenClaw](skill/openclaw/) — 将 winremote 用作 OpenClaw 的 Windows 控制层。
 - [Claude Desktop / Claude Code](skill/claude/) — 配置本地 stdio 或远程流式 HTTP。
 - [Cursor](skill/cursor/) — 添加 winremote 到 `.cursor/mcp.json`。
+- [DeepSeek Harness](skill/dsh/) — 通过配置式 MCP bundle 接入。
 
 ### Hermes 设置
 

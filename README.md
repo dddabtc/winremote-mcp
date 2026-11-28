@@ -33,6 +33,7 @@ winremote-mcp works with MCP-compatible AI agents and clients. Client-specific s
 - [OpenClaw](skill/openclaw/) — use winremote as OpenClaw's Windows control layer.
 - [Claude Desktop / Claude Code](skill/claude/) — configure local stdio or remote streamable HTTP.
 - [Cursor](skill/cursor/) — add winremote to `.cursor/mcp.json`.
+- [DeepSeek Harness](skill/dsh/) — connect through a configuration-only MCP bundle.
 
 ### Hermes Setup
 

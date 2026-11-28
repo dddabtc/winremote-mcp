@@ -332,3 +332,4 @@ See our ready-to-use configurations:
 - **[Claude Desktop](https://github.com/dddabtc/winremote-mcp/tree/master/skill/claude)**: Complete setup guide
 - **[OpenClaw](https://github.com/dddabtc/winremote-mcp/tree/master/skill/openclaw)**: Full skill package  
 - **[Cursor](https://github.com/dddabtc/winremote-mcp/tree/master/skill/cursor)**: `.cursor/mcp.json` config
+- **[DeepSeek Harness](https://github.com/dddabtc/winremote-mcp/tree/master/skill/dsh)**: configuration-only MCP bundle
