@@ -507,15 +507,83 @@ def Shell(command: str, timeout: int = 30, cwd: str = "") -> str:
         if cwd:
             safe_cwd = cwd.replace("'", "''")
             command = f"Set-Location -LiteralPath '{safe_cwd}'; {command}"
+        # PATCH(unicode-safe v2.1): capture bytes, decode with fallbacks.
+        # text=True decodes in the subprocess reader thread as UTF-8 and
+        # crashes on CP866 output from PowerShell (UnicodeDecodeError ->
+        # thread dies -> stdout=None -> "(no output)").
+        # Decode order: utf-8 -> console code page hint (strict, then
+        # near-miss with unknown bytes kept as \xNN hex) -> blind
+        # cp866/cp1251 -> minimal-escape \xNN. Never silent loss.
+
+        def _console_output_cp():
+            # Children with redirected stdout emit text in the shared
+            # console's output code page; [Console]::OutputEncoding set
+            # inside a command persists there across Shell calls.
+            try:
+                import ctypes
+
+                cp = ctypes.windll.kernel32.GetConsoleOutputCP()
+                if cp:
+                    return "utf-8" if cp == 65001 else "cp%d" % cp
+            except Exception:
+                pass
+            return None
+
+        def _decode_win(data, hint=None) -> str:
+            if not data:
+                return ""
+            if isinstance(data, str):
+                return data
+            # 1) clean UTF-8 always wins
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            # 2) console code page hint: strict first...
+            if hint:
+                try:
+                    return data.decode(hint)
+                except (UnicodeDecodeError, LookupError):
+                    pass
+                # ...then near-miss: a few unknown bytes are kept as
+                # \xNN hex escapes for the agent to decipher.
+                try:
+                    s = data.decode(hint, errors="backslashreplace")
+                    if s.count("\\x") <= 8:
+                        return s
+                except (LookupError, UnicodeDecodeError):
+                    pass
+            # 3) blind fallbacks
+            for enc in ("cp866", "cp1251"):
+                if enc == hint:
+                    continue
+                try:
+                    return data.decode(enc)
+                except (UnicodeDecodeError, LookupError):
+                    pass
+            # 4) last resort: fewest escapes, unknown bytes as \xNN
+            best = None
+            for enc in ("utf-8", "cp866", "cp1251") + ((hint,) if hint else ()):
+                try:
+                    s = data.decode(enc, errors="backslashreplace")
+                except (LookupError, UnicodeDecodeError):
+                    continue
+                n = s.count("\\x")
+                if best is None or n < best[0]:
+                    best = (n, s)
+            if best is not None:
+                return best[1]
+            return repr(data)
+
         result = subprocess.run(
             ["powershell", "-NoProfile", "-Command", command],
             capture_output=True,
-            text=True,
             timeout=timeout,
         )
-        output = result.stdout
+        enc_hint = _console_output_cp()
+        output = _decode_win(result.stdout, enc_hint)
         if result.stderr:
-            output += f"\n[STDERR] {result.stderr}"
+            output += f"\n[STDERR] {_decode_win(result.stderr, enc_hint)}"
         if result.returncode != 0:
             output += f"\n[Exit code: {result.returncode}]"
         return output.strip() or "(no output)"
