@@ -95,3 +95,4 @@ For AI developers, see our pre-built configurations:
 - [Claude Desktop Integration](https://github.com/dddabtc/winremote-mcp/tree/master/skill/claude)
 - [OpenClaw Integration](https://github.com/dddabtc/winremote-mcp/tree/master/skill/openclaw)
 - [Cursor Integration](https://github.com/dddabtc/winremote-mcp/tree/master/skill/cursor)
+- [DeepSeek Harness Integration](https://github.com/dddabtc/winremote-mcp/tree/master/skill/dsh)
