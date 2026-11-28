@@ -41,6 +41,59 @@ class TestShell:
             _call_tool("Shell", command="long", timeout=30)
 
 
+class TestShellUnicodeSafeDecode:
+    """Regression tests for silent output loss on non-UTF-8 consoles.
+
+    ``text=True`` used to decode the pipe in the subprocess reader thread
+    as UTF-8, which dies on CP866 output (``stdout=None`` -> ``(no output)``).
+    The patched Shell captures bytes and decodes with fallbacks instead.
+    """
+
+    @patch("subprocess.run")
+    def test_shell_cp866_output_decoded(self, mock_run):
+        # "строка" in CP866: bytes >= 0x80 that are invalid UTF-8 used to
+        # kill the reader thread and the whole output was lost.
+        mock_run.return_value = MagicMock(stdout="строка".encode("cp866"), stderr=b"", returncode=0)
+        result = _call_tool("Shell", command="Write-Output 'строка'")
+        assert "строка" in result
+
+    @patch("subprocess.run")
+    def test_shell_cp866_stderr_decoded(self, mock_run):
+        mock_run.return_value = MagicMock(stdout=b"", stderr="ошибка".encode("cp866"), returncode=1)
+        result = _call_tool("Shell", command="bad")
+        assert "STDERR" in result and "ошибка" in result
+
+    @patch("subprocess.run")
+    def test_shell_utf8_output_decoded(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="Привет".encode("utf-8"), stderr=b"", returncode=0)
+        result = _call_tool("Shell", command="Write-Output 'Привет'")
+        assert "Привет" in result
+
+    @patch("subprocess.run")
+    def test_shell_console_hint_strict(self, mock_run, monkeypatch):
+        import ctypes
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GetConsoleOutputCP.return_value = 866
+        monkeypatch.setattr(ctypes, "windll", MagicMock(kernel32=fake_kernel32), raising=False)
+        mock_run.return_value = MagicMock(stdout="Школа".encode("cp866"), stderr=b"", returncode=0)
+        result = _call_tool("Shell", command="Write-Output 'Школа'")
+        assert "Школа" in result
+
+    @patch("subprocess.run")
+    def test_shell_console_hint_near_miss_keeps_hex(self, mock_run, monkeypatch):
+        # cp1251 has no mapping for 0x98 (CP866 "Ш"): the strict hint fails,
+        # the near-miss keeps the unknown byte as \x98 instead of losing output.
+        import ctypes
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GetConsoleOutputCP.return_value = 1251
+        monkeypatch.setattr(ctypes, "windll", MagicMock(kernel32=fake_kernel32), raising=False)
+        mock_run.return_value = MagicMock(stdout="Привет".encode("cp1251") + b"\x98!", stderr=b"", returncode=0)
+        result = _call_tool("Shell", command="Write-Output 'Привет'")
+        assert "Привет\\x98!" in result
+
+
 class TestScrape:
     @patch("urllib.request.build_opener")
     def test_scrape_success(self, mock_build_opener, monkeypatch):
