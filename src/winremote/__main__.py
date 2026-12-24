@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import inspect
+import json
 import os
 import platform
+import re
 import subprocess
 import time
 from datetime import datetime
@@ -138,6 +140,30 @@ def _check_win32(tool_name: str = "This tool") -> str | None:
     return None
 
 
+def _parse_region(region: object) -> tuple[int, int, int, int] | None:
+    """Parse a Snapshot region argument into an (x, y, width, height) tuple.
+
+    Accepts a list/tuple of four numbers or a string such as "[x, y, w, h]"
+    or "x,y,w,h".
+    """
+    if region is None or region == "" or region == []:
+        return None
+    if isinstance(region, str):
+        text = region.strip()
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = [part for part in re.split(r"[,\s;]+", text) if part]
+        region = parsed
+    if not isinstance(region, (list, tuple)) or len(region) != 4:
+        raise ValueError(f"region must be [x, y, w, h] (four values), got {region!r}")
+    try:
+        x, y, w, h = (int(value) for value in region)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"region must contain four integers, got {region!r}") from exc
+    return (x, y, w, h)
+
+
 # ============================= DESKTOP CONTROL =============================
 
 
@@ -153,14 +179,33 @@ def Snapshot(
     quality: int = 75,
     max_width: int = 0,
     monitor: int = 0,
+    window: int = 0,
+    region: list[int] | str | None = None,
+    grid: bool | str = False,
+    grid_step: int = 100,
+    save_path: str = "",
 ) -> list:
     """Capture desktop screenshot, window list, and interactive UI elements.
 
+    By default the whole virtual desktop is captured. Use `window` or `region`
+    to capture only part of the screen. When the image is downscaled
+    (`max_width`), the text summary reports native and rendered image sizes,
+    the scale factor and the screen-to-image coordinate mapping; grid labels
+    also use screen coordinates.
+
     Args:
-        use_vision: Include screenshot image (default True).
+        use_vision: Include screenshot image (default True). The image is
+            also captured when only `save_path` is given.
         quality: JPEG quality 1-100 (default 75). Lower = smaller.
         max_width: Max image width in pixels. 0=native resolution (default). Set to e.g. 1920 to downscale.
         monitor: Monitor to capture. 0=all monitors (default), 1/2/3=specific monitor.
+        window: Window handle to capture (as listed in the window list); captures the on-screen area of that window.
+        region: Screen region as [x, y, w, h] in absolute screen coordinates. Mutually exclusive with `window`.
+        grid: Overlay a coordinate grid on the screenshot (default False).
+        grid_step: Grid step in screen pixels (default 100).
+        save_path: Save the screenshot (after scaling and grid overlay) to this path on the Windows host.
+            `.png` writes PNG, `.jpg`/`.jpeg` writes JPEG; a directory or trailing slash creates a timestamped
+            `snapshot-*.jpg` inside it.
 
     Returns a list containing:
     - Screenshot image as JPEG (if use_vision=True)
@@ -169,11 +214,33 @@ def Snapshot(
     try:
         parts = []
         use_vision = _tobool(use_vision)
+        parsed_region = _parse_region(region)
+        if window and parsed_region is not None:
+            raise ToolError("Snapshot error: specify either 'window' or 'region', not both")
+        parsed_window = int(window) if window else 0
+        want_image = use_vision or bool(save_path)
+        meta = None
 
         # Screenshot (auto-reconnect session if grab fails)
-        if use_vision:
+        if want_image:
+
+            def _capture_snapshot():
+                return desktop.capture_snapshot(
+                    quality=quality,
+                    max_width=max_width,
+                    monitor=monitor,
+                    window=parsed_window,
+                    region=parsed_region,
+                    grid=_tobool(grid),
+                    grid_step=grid_step,
+                    save_path=save_path,
+                )
+
             try:
-                b64 = desktop.take_screenshot(quality=quality, max_width=max_width, monitor=monitor)
+                b64, meta = _capture_snapshot()
+            except (ValueError, RuntimeError) as screenshot_error:
+                # Invalid arguments (e.g. unknown window handle or bad region) — no point reconnecting.
+                raise ToolError(f"Snapshot error: {screenshot_error}") from screenshot_error
             except Exception as screenshot_error:
                 # Check if a disconnected session is the cause
                 reconnect_result = _ensure_session_connected()
@@ -182,14 +249,43 @@ def Snapshot(
                     raise ToolError(f"Snapshot error: {screenshot_error}") from screenshot_error
                 # Session was disconnected and reconnected, retry
                 try:
-                    b64 = desktop.take_screenshot(quality=quality, max_width=max_width, monitor=monitor)
+                    b64, meta = _capture_snapshot()
                 except Exception as retry_error:
                     raise ToolError(f"Snapshot error (after session reconnect): {retry_error}") from retry_error
-            parts.append(ImageContent(type="image", data=b64, mimeType="image/jpeg"))
+            if use_vision:
+                parts.append(ImageContent(type="image", data=b64, mimeType="image/jpeg"))
 
         # Window list
         windows = desktop.enumerate_windows()
-        win_lines = [f"**System Language:** {desktop._get_system_language()}", "", "**Windows:**"]
+        win_lines = [f"**System Language:** {desktop._get_system_language()}", ""]
+        if meta is not None:
+            reg = meta["region"]
+            native = meta["native"]
+            image = meta["image"]
+            scale = meta["scale"]
+            win_lines.append(
+                f"**Screenshot:** {meta['target']} — screen region x={reg['x']} y={reg['y']} "
+                f"w={reg['width']} h={reg['height']}; native {native['width']}x{native['height']}; "
+                f"image {image['width']}x{image['height']}; scale {scale:.3f}"
+            )
+            if scale < 1.0:
+                win_lines.append(
+                    f"**Coordinate mapping:** screen_x = {reg['x']} + image_x / {scale:.3f}, "
+                    f"screen_y = {reg['y']} + image_y / {scale:.3f}"
+                )
+            else:
+                win_lines.append(
+                    f"**Coordinate mapping:** screen_x = {reg['x']} + image_x, screen_y = {reg['y']} + image_y"
+                )
+            if meta.get("grid"):
+                win_lines.append(
+                    f"**Grid:** step {meta['grid_step']} px in screen coordinates (labels are screen coords)"
+                )
+            saved = meta.get("saved")
+            if saved:
+                win_lines.append(f"**Saved:** {saved['path']} ({saved['bytes']} bytes, {saved['format']})")
+            win_lines.append("")
+        win_lines.append("**Windows:**")
         for w in windows:
             win_lines.append(f"  [{w.handle}] {w.title} ({w.width}x{w.height} at {w.rect[0]},{w.rect[1]})")
 

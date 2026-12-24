@@ -10,14 +10,23 @@ WinRemote MCP provides 40+ tools organized into categories. All tools return str
 Capture screenshot with optional compression and window information.
 
 **Parameters:**
-- `quality` (int, 1-100): JPEG quality, default 85
+- `quality` (int, 1-100): JPEG quality, default 75
 - `max_width` (int): Resize width while preserving aspect ratio
 - `monitor` (int): Monitor number (1, 2, etc.), default captures all
+- `window` (int): Window handle to capture; captures the on-screen area of that window
+- `region` (list `[x, y, w, h]`): Screen region to capture in absolute screen coordinates (mutually exclusive with `window`)
+- `grid` (bool): Overlay a coordinate grid whose labels are screen coordinates, default false
+- `grid_step` (int): Grid step in screen pixels, default 100
+- `save_path` (str): Save the screenshot (after scaling/grid) to this path on the Windows host;
+  `.png` writes PNG, `.jpg`/`.jpeg` writes JPEG, a directory/trailing slash creates a timestamped file
 
 **Returns:**
 - Base64 encoded JPEG image
 - Window list with titles and positions
 - UI element information
+- Screenshot info: captured screen region, native and rendered image sizes, scale factor and
+  screen-to-image coordinate mapping, grid step and saved file path/size (so downscaled images
+  can be mapped back to screen coordinates honestly)
 
 **Example:**
 ```json
@@ -26,7 +35,9 @@ Capture screenshot with optional compression and window information.
   "arguments": {
     "quality": 90,
     "max_width": 1920,
-    "monitor": 1
+    "region": [0, 0, 1920, 1080],
+    "grid": true,
+    "save_path": "C:\\Temp\\snapshot.jpg"
   }
 }
 ```
