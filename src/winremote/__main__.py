@@ -264,6 +264,9 @@ def Type(
 ) -> str:
     """Type text, optionally at specific coordinates.
 
+    Text is sent as Unicode key events on Windows, so Cyrillic and other
+    non-Latin characters work regardless of the active keyboard layout.
+
     Args:
         text: Text to type.
         x: X coordinate (0 = current position).
@@ -275,13 +278,7 @@ def Type(
         if x or y:
             pyautogui.click(x, y)
             time.sleep(0.1)
-        if _tobool(clear):
-            pyautogui.hotkey("ctrl", "a")
-            pyautogui.press("delete")
-            time.sleep(0.05)
-        pyautogui.typewrite(text, interval=0.02) if text.isascii() else pyautogui.write(text)
-        if _tobool(press_enter):
-            pyautogui.press("enter")
+        desktop.type_text(text, clear=_tobool(clear), press_enter=_tobool(press_enter))
         return f"Typed {len(text)} chars"
     except Exception as e:
         raise ToolError(f"Type error: {e}") from e

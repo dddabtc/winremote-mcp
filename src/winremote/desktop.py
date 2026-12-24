@@ -6,6 +6,7 @@ import base64
 import ctypes
 import io
 import locale
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -64,6 +65,157 @@ def _get_system_language() -> str:
         return locale.getdefaultlocale()[0] or "en_US"
     except Exception:
         return "en_US"
+
+
+# ---------------------------------------------------------------------------
+# Keyboard input (layout-independent Unicode via SendInput)
+# ---------------------------------------------------------------------------
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+
+_VK_TAB = 0x09
+_VK_RETURN = 0x0D
+_VK_CONTROL = 0x11
+_VK_DELETE = 0x2E
+_VK_A = 0x41
+
+_TEXT_SPECIAL_VKS = {"\n": _VK_RETURN, "\r": _VK_RETURN, "\t": _VK_TAB}
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def _get_user32() -> object:
+    """Return the Win32 user32 DLL, or None when running outside Windows."""
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    try:
+        return win_dll("user32", use_last_error=True)
+    except OSError:
+        return None
+
+
+_USER32 = _get_user32()
+
+
+def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+    event = _INPUT()
+    event.type = _INPUT_KEYBOARD
+    event.u.ki.wVk = vk
+    event.u.ki.wScan = scan
+    event.u.ki.dwFlags = flags
+    event.u.ki.time = 0
+    event.u.ki.dwExtraInfo = None
+    return event
+
+
+def _vk_events(vk: int) -> list[_INPUT]:
+    return [_key_event(vk=vk), _key_event(vk=vk, flags=_KEYEVENTF_KEYUP)]
+
+
+def _send_inputs(events: list[_INPUT]) -> None:
+    """Send keyboard events through SendInput, raising if any were dropped."""
+    if _USER32 is None:
+        raise RuntimeError("SendInput is only available on Windows")
+    array = (_INPUT * len(events))(*events)
+    sent = _USER32.SendInput(len(events), array, ctypes.sizeof(_INPUT))
+    if sent != len(events):
+        raise OSError(f"SendInput sent {sent}/{len(events)} events (winerror {ctypes.get_last_error()})")
+
+
+def _char_events(char: str) -> list[_INPUT]:
+    """Translate one character into SendInput keyboard events.
+
+    Special keys are sent as virtual keys; every other character goes out as
+    UTF-16 code units with KEYEVENTF_UNICODE, which bypasses the active
+    keyboard layout and IME composition. Astral characters become a surrogate
+    pair of code units.
+    """
+    vk = _TEXT_SPECIAL_VKS.get(char)
+    if vk is not None:
+        return _vk_events(vk)
+    events: list[_INPUT] = []
+    data = char.encode("utf-16-le", "surrogatepass")
+    for offset in range(0, len(data), 2):
+        code_unit = int.from_bytes(data[offset : offset + 2], "little")
+        events.append(_key_event(scan=code_unit, flags=_KEYEVENTF_UNICODE))
+        events.append(_key_event(scan=code_unit, flags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
+    return events
+
+
+def type_text(text: str, clear: bool = False, press_enter: bool = False, interval: float = 0.002) -> int:
+    """Type *text* into the focused window and return the number of characters.
+
+    On Windows the text is sent as Unicode key events (SendInput with
+    KEYEVENTF_UNICODE), so it is independent of the active keyboard layout:
+    Cyrillic, Latin and other characters arrive as-is regardless of layout or
+    IME state. Outside Windows (e.g. unit tests) pyautogui is used as a
+    best-effort fallback.
+
+    Args:
+        text: Text to type.
+        clear: Select all (Ctrl+A) and delete existing content first.
+        press_enter: Press Enter after typing.
+        interval: Delay between characters in seconds.
+    """
+    if _USER32 is not None:
+        if clear:
+            _send_inputs(
+                [
+                    _key_event(vk=_VK_CONTROL),
+                    _key_event(vk=_VK_A),
+                    _key_event(vk=_VK_A, flags=_KEYEVENTF_KEYUP),
+                    _key_event(vk=_VK_CONTROL, flags=_KEYEVENTF_KEYUP),
+                    *_vk_events(_VK_DELETE),
+                ]
+            )
+            time.sleep(0.05)
+        for char in text:
+            _send_inputs(_char_events(char))
+            if interval:
+                time.sleep(interval)
+        if press_enter:
+            _send_inputs(_vk_events(_VK_RETURN))
+        return len(text)
+
+    # Fallback outside Windows: best-effort pyautogui.
+    if clear:
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.press("delete")
+        time.sleep(0.05)
+    pyautogui.typewrite(text, interval=0.02) if text.isascii() else pyautogui.write(text)
+    if press_enter:
+        pyautogui.press("enter")
+    return len(text)
 
 
 # ---------------------------------------------------------------------------
