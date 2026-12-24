@@ -8,6 +8,7 @@ the bindings from ``UIAutomationCore.dll`` on first use.
 
 from __future__ import annotations
 
+import gc
 import threading
 
 _LOCK = threading.Lock()
@@ -136,6 +137,40 @@ def _ancestor_brief(info: dict) -> dict:
     }
 
 
+def _probe(x: int, y: int, comtypes_mod: object, uia_mod: object, control_types: dict[int, str]) -> dict | None:
+    """Do the actual UIA lookup; all COM pointers live (and die) in this frame."""
+    automation = comtypes_mod.client.CreateObject(uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation)
+    element = automation.ElementFromPoint(uia_mod.tagPOINT(int(x), int(y)))
+    if _is_null(element):
+        return None
+    info = _describe_element(element, control_types)
+    window = None
+    if info["control_type"] == "Window":
+        window = {"hwnd": info["hwnd"], "title": info["name"], "class_name": info["class_name"]}
+    current = element
+    while window is None and current is not None:
+        if len(info["ancestors"]) >= _MAX_ANCESTORS:
+            break
+        try:
+            parent = automation.ControlViewWalker.GetParentElement(current)
+        except Exception:
+            break
+        if _is_null(parent):
+            break
+        parent_info = _describe_element(parent, control_types)
+        info["ancestors"].append(_ancestor_brief(parent_info))
+        if parent_info["control_type"] == "Window":
+            window = {
+                "hwnd": parent_info["hwnd"],
+                "title": parent_info["name"],
+                "class_name": parent_info["class_name"],
+            }
+            break
+        current = parent
+    info["window"] = window
+    return info
+
+
 def _hit_test(x: int, y: int) -> dict | None:
     """Element info at screen point (x, y) using UIA; runs on the worker thread."""
     comtypes_mod, uia_mod, control_types = _load()
@@ -149,38 +184,13 @@ def _hit_test(x: int, y: int) -> dict | None:
         # Thread already has a COM apartment (e.g. STA) — reuse it.
         pass
     try:
-        automation = comtypes_mod.client.CreateObject(uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation)
-        element = automation.ElementFromPoint(uia_mod.tagPOINT(int(x), int(y)))
-        if _is_null(element):
-            return None
-        info = _describe_element(element, control_types)
-        window = None
-        if info["control_type"] == "Window":
-            window = {"hwnd": info["hwnd"], "title": info["name"], "class_name": info["class_name"]}
-        current = element
-        while window is None and current is not None:
-            if len(info["ancestors"]) >= _MAX_ANCESTORS:
-                break
-            try:
-                parent = automation.ControlViewWalker.GetParentElement(current)
-            except Exception:
-                break
-            if _is_null(parent):
-                break
-            parent_info = _describe_element(parent, control_types)
-            info["ancestors"].append(_ancestor_brief(parent_info))
-            if parent_info["control_type"] == "Window":
-                window = {
-                    "hwnd": parent_info["hwnd"],
-                    "title": parent_info["name"],
-                    "class_name": parent_info["class_name"],
-                }
-                break
-            current = parent
-        info["window"] = window
-        return info
+        return _probe(x, y, comtypes_mod, uia_mod, control_types)
     finally:
         if co_initialized:
+            # Release the COM objects (and any reference cycles) _probe created
+            # before uninitializing: releasing them after CoUninitialize unloaded
+            # uiautomationcore.dll crashes the process with 0xC0000005.
+            gc.collect()
             try:
                 comtypes_mod.CoUninitialize()
             except Exception:
