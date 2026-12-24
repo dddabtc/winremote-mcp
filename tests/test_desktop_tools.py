@@ -183,11 +183,26 @@ class TestReconnectSession:
             assert "connected to console" in result[0].text.lower()
 
 
+_SNAPSHOT_META = {
+    "target": "full desktop",
+    "region": {"x": 0, "y": 0, "width": 100, "height": 50},
+    "native": {"width": 100, "height": 50},
+    "image": {"width": 100, "height": 50},
+    "scale": 1.0,
+    "grid": False,
+    "grid_step": 0,
+    "saved": None,
+}
+
+
 class TestSnapshotAutoReconnect:
     def test_snapshot_screenshot_fails_then_succeeds_after_reconnect(self):
         with patch("winremote.__main__.desktop") as mock_desktop:
             # First call fails, second succeeds
-            mock_desktop.take_screenshot.side_effect = [Exception("screen grab failed"), "base64data"]
+            mock_desktop.capture_snapshot.side_effect = [
+                Exception("screen grab failed"),
+                ("base64data", _SNAPSHOT_META),
+            ]
             mock_desktop.enumerate_windows.return_value = []
             mock_desktop.get_interactive_elements.return_value = []
             mock_desktop._get_system_language.return_value = "en-US"
@@ -203,19 +218,19 @@ class TestSnapshotAutoReconnect:
                     # Should have called ensure_session_connected
                     mock_ensure.assert_called_once()
                     # Should have retried screenshot
-                    assert mock_desktop.take_screenshot.call_count == 2
+                    assert mock_desktop.capture_snapshot.call_count == 2
 
     def test_snapshot_non_screen_error_not_retried(self):
         with patch("winremote.__main__.desktop") as mock_desktop:
             # Non-screen-related error should not trigger reconnect
-            mock_desktop.take_screenshot.side_effect = Exception("some other error")
+            mock_desktop.capture_snapshot.side_effect = Exception("some other error")
 
             with pytest.raises(ToolError, match="some other error"):
                 _call_tool("Snapshot")
 
     def test_snapshot_reconnect_fails(self):
         with patch("winremote.__main__.desktop") as mock_desktop:
-            mock_desktop.take_screenshot.side_effect = Exception("screen grab failed")
+            mock_desktop.capture_snapshot.side_effect = Exception("screen grab failed")
 
             with patch("winremote.__main__._ensure_session_connected") as mock_ensure:
                 mock_ensure.return_value = "Failed to reconnect"

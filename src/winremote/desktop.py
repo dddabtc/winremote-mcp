@@ -6,7 +6,11 @@ import base64
 import ctypes
 import io
 import locale
+import math
+import os
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 try:
@@ -29,7 +33,7 @@ try:
 except ImportError:
     HAS_WIN32 = False
 
-from PIL import ImageGrab
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 # Enable DPI awareness so screenshots capture native resolution (e.g. 4K)
 try:
@@ -195,6 +199,210 @@ def take_screenshot(quality: int = 75, max_width: int = 0, monitor: int = 0) -> 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=True)
     return base64.b64encode(buf.getvalue()).decode()
+
+
+# ---------------------------------------------------------------------------
+# Snapshot: window/region capture, coordinate grid, save to file
+# ---------------------------------------------------------------------------
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+
+def _virtual_screen_rect() -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) of the virtual desktop in screen coordinates."""
+    if HAS_WIN32:
+        try:
+            x = win32api.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+            y = win32api.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+            w = win32api.GetSystemMetrics(_SM_CXVIRTUALSCREEN)
+            h = win32api.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
+            if w > 0 and h > 0:
+                return (x, y, x + w, y + h)
+        except Exception:
+            pass
+    try:
+        img = ImageGrab.grab(all_screens=True)
+        return (0, 0, img.width, img.height)
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _resolve_capture_rect(
+    window: int,
+    region: tuple[int, int, int, int] | None,
+    monitor: int,
+) -> tuple[tuple[int, int, int, int], str]:
+    """Resolve which screen rectangle to capture and return (bbox, target label)."""
+    screen = _virtual_screen_rect()
+    if screen[2] <= screen[0] or screen[3] <= screen[1]:
+        raise RuntimeError("Could not determine the screen bounds")
+    if window and region is not None:
+        raise ValueError("specify either 'window' or 'region', not both")
+    if window:
+        if not HAS_WIN32:
+            raise RuntimeError("pywin32 not installed — window capture requires it")
+        hwnd = int(window)
+        if not win32gui.IsWindow(hwnd):
+            raise ValueError(f"window handle {hwnd} not found")
+        title = win32gui.GetWindowText(hwnd)
+        wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
+        left = max(wl, screen[0])
+        top = max(wt, screen[1])
+        right = min(wr, screen[2])
+        bottom = min(wb, screen[3])
+        if right <= left or bottom <= top:
+            raise ValueError(
+                f"window [{hwnd}] '{title}' is minimized or outside the screen "
+                f"(rect {wl},{wt},{wr},{wb}; screen {screen[0]},{screen[1]}-{screen[2]},{screen[3]})"
+            )
+        return (left, top, right, bottom), f"window [{hwnd}] '{title}'"
+    if region is not None:
+        x, y, w, h = region
+        if w <= 0 or h <= 0:
+            raise ValueError(f"region {x},{y},{w},{h} has non-positive size")
+        left = max(x, screen[0])
+        top = max(y, screen[1])
+        right = min(x + w, screen[2])
+        bottom = min(y + h, screen[3])
+        if right <= left or bottom <= top:
+            raise ValueError(
+                f"region {x},{y},{w},{h} is outside the screen {screen[0]},{screen[1]}-{screen[2]},{screen[3]}"
+            )
+        return (left, top, right, bottom), f"region x={left} y={top} w={right - left} h={bottom - top}"
+    if monitor and monitor > 0:
+        bbox = _get_monitor_bbox(monitor)
+        left = max(bbox[0], screen[0])
+        top = max(bbox[1], screen[1])
+        right = min(bbox[2], screen[2])
+        bottom = min(bbox[3], screen[3])
+        if right <= left or bottom <= top:
+            raise ValueError(f"monitor {monitor} is outside the virtual screen")
+        return (left, top, right, bottom), f"monitor {monitor}"
+    return screen, "full desktop"
+
+
+def _draw_grid(img: Image.Image, origin_x: int, origin_y: int, scale: float, step: int) -> None:
+    """Draw a coordinate grid over *img* in place.
+
+    Lines sit at multiples of *step* in screen coordinates and their labels
+    show screen coordinates, so they stay meaningful when the image is
+    downscaled by *scale*.
+    """
+    if step <= 0:
+        step = 100
+    width, height = img.size
+    x_end = origin_x + int(round(width / scale))
+    y_end = origin_y + int(round(height / scale))
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    line_color = (0, 160, 255, 110)
+    label_bg = (0, 0, 0, 170)
+    label_fg = (255, 255, 255, 240)
+    try:
+        font = ImageFont.truetype("arial.ttf", 12)
+    except Exception:
+        font = ImageFont.load_default()
+
+    # Label every k-th line so labels stay readable after downscaling.
+    label_every = max(1, int(math.ceil(36.0 / max(step * scale, 1e-6))))
+
+    xs = range(math.ceil(origin_x / step) * step, x_end + 1, step)
+    for index, sx in enumerate(xs):
+        px = int(round((sx - origin_x) * scale))
+        if not 0 <= px < width:
+            continue
+        draw.line([(px, 0), (px, height)], fill=line_color, width=1)
+        if index % label_every == 0:
+            text = str(sx)
+            tw = draw.textlength(text, font=font)
+            tx = px + 2 if px + tw + 8 < width else max(0, px - tw - 4)
+            draw.rectangle([tx - 2, 2, tx + tw + 2, 16], fill=label_bg)
+            draw.text((tx, 3), text, fill=label_fg, font=font)
+
+    ys = range(math.ceil(origin_y / step) * step, y_end + 1, step)
+    for index, sy in enumerate(ys):
+        py = int(round((sy - origin_y) * scale))
+        if not 0 <= py < height:
+            continue
+        draw.line([(0, py), (width, py)], fill=line_color, width=1)
+        if index % label_every == 0:
+            text = str(sy)
+            tw = draw.textlength(text, font=font)
+            draw.rectangle([2, py + 1, tw + 8, py + 17], fill=label_bg)
+            draw.text((5, py + 2), text, fill=label_fg, font=font)
+
+    img.paste(overlay, (0, 0), overlay)
+
+
+def _save_snapshot(img: Image.Image, save_path: str, quality: int) -> dict:
+    """Save *img* to *save_path* and return metadata about the written file."""
+    raw = os.path.expanduser(save_path.strip())
+    if not raw:
+        raise ValueError("save_path is empty")
+    path = Path(raw)
+    if raw.endswith(("/", "\\")) or (path.exists() and path.is_dir()):
+        path = path / f"snapshot-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+    fmt = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG"}.get(path.suffix.lower())
+    if fmt is None:
+        path = path.with_suffix(".jpg")
+        fmt = "JPEG"
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "PNG":
+        img.save(path, format="PNG")
+    else:
+        img.save(path, format="JPEG", quality=quality, optimize=True)
+    return {"path": str(path), "bytes": path.stat().st_size, "format": fmt}
+
+
+def capture_snapshot(
+    quality: int = 75,
+    max_width: int = 0,
+    monitor: int = 0,
+    window: int = 0,
+    region: tuple[int, int, int, int] | None = None,
+    grid: bool = False,
+    grid_step: int = 100,
+    save_path: str = "",
+) -> tuple[str, dict]:
+    """Capture the desktop (or a window/region/monitor), optionally add a grid and save it.
+
+    Returns ``(base64 JPEG, metadata)``. Metadata reports the captured screen
+    rectangle, native and output image sizes, the downscale factor and the
+    saved file (when ``save_path`` is given), so callers can map image
+    coordinates back to screen coordinates honestly.
+    """
+    bbox, target = _resolve_capture_rect(window, region, monitor)
+    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    if img.mode in ("RGBA", "LA"):
+        img = img.convert("RGB")
+    origin_x, origin_y = bbox[0], bbox[1]
+    native_w, native_h = img.size
+    scale = 1.0
+    if max_width > 0 and img.width > max_width:
+        scale = max_width / img.width
+        img = img.resize((max_width, int(round(img.height * scale))), Image.Resampling.LANCZOS)
+    step = grid_step if grid_step > 0 else 100
+    if grid:
+        _draw_grid(img, origin_x, origin_y, scale, step)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    meta = {
+        "target": target,
+        "region": {"x": origin_x, "y": origin_y, "width": native_w, "height": native_h},
+        "native": {"width": native_w, "height": native_h},
+        "image": {"width": img.width, "height": img.height},
+        "scale": scale,
+        "grid": bool(grid),
+        "grid_step": step if grid else 0,
+        "saved": None,
+    }
+    if save_path:
+        meta["saved"] = _save_snapshot(img, save_path, quality)
+    return base64.b64encode(buf.getvalue()).decode(), meta
 
 
 # ---------------------------------------------------------------------------
