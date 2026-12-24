@@ -5,6 +5,7 @@ from __future__ import annotations
 TOOL_TIERS = {
     "tier1": {
         "Snapshot",
+        "HitTest",
         "AnnotatedSnapshot",
         "GetClipboard",
         "GetSystemInfo",

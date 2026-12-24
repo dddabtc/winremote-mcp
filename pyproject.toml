@@ -22,6 +22,7 @@ dependencies = [
     "pyautogui>=0.9.54",
     "psutil>=5.9.0",
     "pywin32>=306; sys_platform == 'win32'",
+    "comtypes>=1.5.0; sys_platform == 'win32'",
     "Pillow>=12.2.0",
     "click>=8.0.0",
     "python-dotenv>=1.0.0",

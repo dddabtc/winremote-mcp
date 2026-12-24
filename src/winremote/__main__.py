@@ -138,6 +138,86 @@ def _check_win32(tool_name: str = "This tool") -> str | None:
     return None
 
 
+def _shorten(text: object, limit: int) -> str:
+    value = str(text or "").strip()
+    if len(value) > limit:
+        return value[: limit - 3] + "..."
+    return value
+
+
+def _element_brief(info: dict) -> str:
+    """One-line description of a hit_test() element ('' when nothing useful)."""
+    if not info or info.get("source") == "none":
+        return ""
+    kind = info.get("control_type") or info.get("class_name") or "element"
+    name = _shorten(info.get("name"), 60)
+    parts = [f"{kind} '{name}'" if name else kind]
+    window = info.get("window") or {}
+    title = _shorten(window.get("title"), 60)
+    if title:
+        parts.append(f"in window '{title}' [{window.get('hwnd', 0)}]")
+    return " ".join(parts)
+
+
+def _format_hit_test(x: int, y: int, info: dict) -> str:
+    """Format a hit_test() result for the HitTest tool."""
+    lines = [f"**HitTest at ({x}, {y})**"]
+    if not info or info.get("source") == "none":
+        lines.append("  No element found at this point.")
+        note = (info or {}).get("note")
+        if note:
+            lines.append(f"  note: {note}")
+        return "\n".join(lines)
+    kind = info.get("control_type") or info.get("class_name") or "element"
+    localized = info.get("localized_type") or ""
+    type_text = f"{kind} ({localized})" if localized else kind
+    name = _shorten(info.get("name"), 120)
+    lines.append(f"  element: {type_text}" + (f" '{name}'" if name else ""))
+    detail = []
+    if info.get("class_name"):
+        detail.append(f"class: '{info['class_name']}'")
+    if info.get("automation_id"):
+        detail.append(f"automation_id: '{info['automation_id']}'")
+    detail.append(f"enabled: {info.get('enabled')}")
+    detail.append(f"offscreen: {info.get('offscreen')}")
+    lines.append("  " + "  ".join(detail))
+    help_text = _shorten(info.get("help_text"), 120) or "(none)"
+    extra = f"tooltip: '{help_text}'"
+    accel = _shorten(info.get("accelerator_key"), 40)
+    if accel:
+        extra += f"  accelerator: '{accel}'"
+    lines.append(f"  {extra}")
+    rect = info.get("rect")
+    if rect:
+        cx = rect["x"] + rect["width"] // 2
+        cy = rect["y"] + rect["height"] // 2
+        lines.append(f"  rect: x={rect['x']} y={rect['y']} w={rect['width']} h={rect['height']}  center ({cx}, {cy})")
+    else:
+        lines.append("  rect: (unknown)")
+    lines.append(f"  hwnd: {info.get('hwnd', 0)}  pid: {info.get('process_id', 0)}  source: {info.get('source', '?')}")
+    window = info.get("window")
+    if window:
+        lines.append(
+            f"  window: '{window.get('title', '')}' [{window.get('hwnd', 0)}] (class {window.get('class_name', '')})"
+        )
+    else:
+        lines.append("  window: (none — desktop)")
+    ancestors = info.get("ancestors") or []
+    if ancestors:
+        lines.append("  ancestors:")
+        for index, item in enumerate(ancestors, 1):
+            akind = item.get("control_type") or item.get("class_name") or "?"
+            aname = _shorten(item.get("name"), 60)
+            suffix = f" '{aname}'" if aname else ""
+            lines.append(
+                f"    [{index}] {akind}{suffix} (class {item.get('class_name', '')}, hwnd={item.get('hwnd', 0)})"
+            )
+    note = info.get("note")
+    if note:
+        lines.append(f"  note: UIA fallback ({note})")
+    return "\n".join(lines)
+
+
 # ============================= DESKTOP CONTROL =============================
 
 
@@ -215,6 +295,33 @@ def Snapshot(
 
 @mcp.tool(
     annotations=ToolAnnotations(
+        title="HitTest",
+        readOnlyHint=True,
+        openWorldHint=False,
+    )
+)
+def HitTest(x: int, y: int) -> str:
+    """Describe the UI element at screen coordinates (x, y).
+
+    Uses Windows UI Automation (comtypes + UIAutomationCore) to report the
+    element under the point: name, control type, class, automation id,
+    tooltip/help text, bounding rectangle and owning window, plus a short
+    ancestor chain. Falls back to a plain Win32 hit-test (noted in the reply)
+    when UIA is unavailable or times out.
+
+    Args:
+        x: X coordinate in screen pixels.
+        y: Y coordinate in screen pixels.
+    """
+    try:
+        info = desktop.hit_test(x, y)
+    except Exception as e:
+        raise ToolError(f"HitTest error: {e}") from e
+    return _format_hit_test(x, y, info)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
         title="Click",
         destructiveHint=False,
         openWorldHint=False,
@@ -228,6 +335,10 @@ def Click(
 ) -> str:
     """Mouse click at screen coordinates.
 
+    The reply also reports the UI element under (x, y) when it can be
+    determined: a best-effort UI Automation hit-test (Win32 fallback and a
+    short timeout so a hung application cannot stall the click).
+
     Args:
         x: X coordinate.
         y: Y coordinate.
@@ -235,15 +346,21 @@ def Click(
         action: 'click', 'double', or 'hover'.
     """
     try:
+        element = ""
+        try:
+            element = _element_brief(desktop.hit_test(x, y, timeout=1.0))
+        except Exception:
+            element = ""
+        suffix = f" — element: {element}" if element else ""
         if action == "hover":
             pyautogui.moveTo(x, y)
-            return f"Hovered at ({x},{y})"
+            return f"Hovered at ({x},{y}){suffix}"
         elif action == "double":
             pyautogui.doubleClick(x, y, button=button)
-            return f"Double-clicked {button} at ({x},{y})"
+            return f"Double-clicked {button} at ({x},{y}){suffix}"
         else:
             pyautogui.click(x, y, button=button)
-            return f"Clicked {button} at ({x},{y})"
+            return f"Clicked {button} at ({x},{y}){suffix}"
     except Exception as e:
         raise ToolError(f"Click error: {e}") from e
 
