@@ -39,6 +39,7 @@ class TestMCPToolRegistration:
 
         expected = {
             "Snapshot",
+            "HitTest",
             "Click",
             "Type",
             "Scroll",

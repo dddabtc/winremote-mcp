@@ -32,13 +32,14 @@ Capture screenshot with optional compression and window information.
 ```
 
 ### Click
-Perform mouse clicks at specified coordinates.
+Perform mouse clicks at specified coordinates. The reply also reports the UI
+element under the point when it can be determined (best-effort UI Automation
+hit-test with Win32 fallback and a short timeout).
 
 **Parameters:**
 - `x` (int): X coordinate
 - `y` (int): Y coordinate  
 - `button` (str): "left", "right", or "middle", default "left"
-- `clicks` (int): Number of clicks, default 1
 - `action` (str): "click", "double", or "hover", default "click"
 
 **Example:**
@@ -49,7 +50,36 @@ Perform mouse clicks at specified coordinates.
     "x": 500,
     "y": 300,
     "button": "left",
-    "clicks": 2
+    "action": "double"
+  }
+}
+```
+
+### HitTest
+Describe the UI element under a screen point (read-only).
+
+Uses Windows UI Automation (`comtypes` + `UIAutomationCore`, `ElementFromPoint`)
+and walks a short ancestor chain with the Control View walker. Falls back to a
+plain Win32 window hit-test when UIA is unavailable or times out; the reply then
+contains a `note` with the fallback reason.
+
+**Parameters:**
+- `x` (int): X coordinate in screen pixels
+- `y` (int): Y coordinate in screen pixels
+
+**Returns:**
+- Element name, control type (programmatic and localized), class, automation id,
+  tooltip/help text, accelerator key, bounding rectangle and center,
+  enabled/offscreen flags, hwnd, pid, owning window and ancestor chain
+- `source`: `uia` or `win32` fallback
+
+**Example:**
+```json
+{
+  "tool": "HitTest",
+  "arguments": {
+    "x": 500,
+    "y": 300
   }
 }
 ```

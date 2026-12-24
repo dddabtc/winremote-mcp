@@ -520,12 +520,13 @@ See [SECURITY.md](SECURITY.md) for the full security guide.
 |------|-------------|
 | **Desktop** | |
 | Snapshot | Screenshot (JPEG, configurable quality/max_width) + window list + UI elements |
+| HitTest | Describe the UI element at screen coordinates (UIA, Win32 fallback) |
 | AnnotatedSnapshot | Screenshot with numbered labels on interactive elements |
 | OCR | Extract text from screen via OCR (pytesseract or Windows built-in) |
 | ScreenRecord | Record screen activity as animated GIF |
 | PlaySound | Play audio file on Windows host (.wav/.mp3/.ogg/.wma/.m4a, local path or URL) |
 | **Input** | |
-| Click | Mouse click (left/right/middle, single/double/hover) |
+| Click | Mouse click (left/right/middle, single/double/hover); reports the element under the point when available |
 | Type | Type text at coordinates |
 | Scroll | Vertical/horizontal scroll |
 | Move | Move mouse / drag |

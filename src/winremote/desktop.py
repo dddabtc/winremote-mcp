@@ -31,6 +31,8 @@ except ImportError:
 
 from PIL import ImageGrab
 
+from winremote import uia
+
 # Enable DPI awareness so screenshots capture native resolution (e.g. 4K)
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
@@ -358,3 +360,136 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         return "Notification shown"
     except Exception as e:
         return f"Failed: {e}"
+
+
+# ---------------------------------------------------------------------------
+# UI element hit-test (UI Automation with Win32 fallback)
+# ---------------------------------------------------------------------------
+
+
+def _rect_dict(rect: object) -> dict | None:
+    """Convert a Win32 (left, top, right, bottom) rectangle to the dict form."""
+    try:
+        left, top, right, bottom = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+    except Exception:
+        return None
+    return {"x": left, "y": top, "width": max(0, right - left), "height": max(0, bottom - top)}
+
+
+def _win32_window_info(hwnd: int) -> dict:
+    """Best-effort Win32 description of a window handle."""
+    info = {"hwnd": int(hwnd), "class_name": "", "name": "", "rect": None, "process_id": 0}
+    try:
+        info["class_name"] = str(win32gui.GetClassName(hwnd))
+    except Exception:
+        pass
+    try:
+        info["name"] = str(win32gui.GetWindowText(hwnd))
+    except Exception:
+        pass
+    try:
+        info["rect"] = _rect_dict(win32gui.GetWindowRect(hwnd))
+    except Exception:
+        pass
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        info["process_id"] = int(pid or 0)
+    except Exception:
+        pass
+    return info
+
+
+def _win32_element_at(x: int, y: int) -> dict:
+    """Win32 fallback for hit_test(): describe the window/control under a point."""
+    info = {
+        "source": "win32",
+        "name": "",
+        "control_type": "",
+        "control_type_id": 0,
+        "localized_type": "",
+        "class_name": "",
+        "automation_id": "",
+        "help_text": "",
+        "accelerator_key": "",
+        "enabled": None,
+        "offscreen": False,
+        "process_id": 0,
+        "hwnd": 0,
+        "rect": None,
+        "window": None,
+        "ancestors": [],
+        "note": None,
+    }
+    if not HAS_WIN32:
+        return info
+    try:
+        hwnd = int(win32gui.WindowFromPoint((int(x), int(y))))
+    except Exception:
+        return info
+    if not hwnd:
+        return info
+    own = _win32_window_info(hwnd)
+    info["hwnd"] = own["hwnd"]
+    info["class_name"] = own["class_name"]
+    info["name"] = own["name"]
+    info["rect"] = own["rect"]
+    info["process_id"] = own["process_id"]
+    try:
+        info["enabled"] = bool(win32gui.IsWindowEnabled(hwnd))
+    except Exception:
+        pass
+    current = hwnd
+    for _ in range(8):
+        try:
+            parent = int(win32gui.GetParent(current))
+        except Exception:
+            break
+        if not parent or parent == current:
+            break
+        info["ancestors"].append(_win32_window_info(parent))
+        current = parent
+    top = info["ancestors"][-1] if info["ancestors"] else own
+    info["window"] = {"hwnd": top["hwnd"], "title": top["name"], "class_name": top["class_name"]}
+    return info
+
+
+def _fill_window_from_hwnd(info: dict) -> dict:
+    """Resolve the owning top-level window via Win32 when UIA had no Window ancestor."""
+    if info.get("window") is not None or not HAS_WIN32 or not info.get("hwnd"):
+        return info
+    hwnd = int(info["hwnd"])
+    try:
+        root = int(win32gui.GetAncestor(hwnd, 2))  # GA_ROOT
+    except Exception:
+        root = 0
+    if root and root != hwnd:
+        win = _win32_window_info(root)
+        if win["name"] or win["class_name"]:
+            info["window"] = {"hwnd": win["hwnd"], "title": win["name"], "class_name": win["class_name"]}
+    return info
+
+
+def hit_test(x: int, y: int, timeout: float = 5.0) -> dict:
+    """Describe the UI element at screen point (x, y).
+
+    Tries UI Automation first (``winremote.uia``; bounded by *timeout* so a hung
+    application cannot block the caller), then falls back to a plain Win32
+    window hit-test. ``source`` in the result is ``"uia"``, ``"win32"`` or
+    ``"none"``; when UIA was skipped, ``note`` carries the reason.
+    """
+    note = None
+    info = None
+    try:
+        info = uia.hit_test(int(x), int(y), timeout=timeout)
+    except Exception as exc:
+        note = f"{type(exc).__name__}: {exc}"
+    else:
+        if info is None:
+            note = uia.last_error() or "UIA unavailable"
+    if info is not None:
+        info.setdefault("source", "uia")
+        info.setdefault("note", None)
+        return _fill_window_from_hwnd(info)
+    fallback = _win32_element_at(x, y)
+    fallback["note"] = note
+    return fallback
