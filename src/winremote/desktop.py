@@ -172,14 +172,16 @@ def _char_events(char: str) -> list[_INPUT]:
     return events
 
 
-def type_text(text: str, clear: bool = False, press_enter: bool = False, interval: float = 0.002) -> int:
+def type_text(text: str, clear: bool = False, press_enter: bool = False, interval: float = 0.01) -> int:
     """Type *text* into the focused window and return the number of characters.
 
     On Windows the text is sent as Unicode key events (SendInput with
     KEYEVENTF_UNICODE), so it is independent of the active keyboard layout:
     Cyrillic, Latin and other characters arrive as-is regardless of layout or
-    IME state. Outside Windows (e.g. unit tests) pyautogui is used as a
-    best-effort fallback.
+    IME state. A 10 ms gap between characters is used because faster bursts
+    (e.g. 2 ms) can corrupt digits in the Windows 11 Notepad input queue.
+    Outside Windows (e.g. unit tests) pyautogui is used as a best-effort
+    fallback.
 
     Args:
         text: Text to type.
