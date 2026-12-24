@@ -202,6 +202,86 @@ def take_screenshot(quality: int = 75, max_width: int = 0, monitor: int = 0) -> 
 # ---------------------------------------------------------------------------
 
 
+def _is_foreground(hwnd: int) -> bool:
+    """Return True if *hwnd* currently owns the foreground."""
+    try:
+        return int(win32gui.GetForegroundWindow()) == int(hwnd)
+    except Exception:
+        return False
+
+
+def _bring_to_foreground(hwnd: int) -> str:
+    """Bring *hwnd* to the foreground, working around the Windows foreground lock.
+
+    ``SetForegroundWindow`` called from a background process is restricted:
+    while the user has recently interacted with another window the call fails
+    and only the taskbar button flashes. Try the standard fallbacks in order:
+
+    1. a plain ``SetForegroundWindow``;
+    2. a synthetic ALT key press, which releases the foreground lock;
+    3. attaching the input queues of the foreground and target threads, then
+       ``BringWindowToTop`` + ``SetForegroundWindow``;
+    4. toggling the topmost flag so the window is visually above its
+       neighbours even when keyboard focus cannot be moved.
+
+    Returns ``"foreground"`` when *hwnd* became the foreground window,
+    ``"topmost"`` when only the visual fallback was applied, and ``"none"``
+    when all attempts failed.
+    """
+    # 1) Plain call — succeeds when the foreground lock is not held.
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+        if _is_foreground(hwnd):
+            return "foreground"
+    except Exception:
+        pass
+
+    # 2) Synthetic ALT press: the system treats this process as the last
+    #    input receiver and releases the foreground lock.
+    try:
+        user32 = ctypes.windll.user32
+        user32.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        user32.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32gui.SetForegroundWindow(hwnd)
+        if _is_foreground(hwnd):
+            return "foreground"
+    except Exception:
+        pass
+
+    # 3) Attach the input queues of the current, foreground and target
+    #    threads, then set the foreground window and detach again.
+    try:
+        user32 = ctypes.windll.user32
+        current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+        fg_hwnd = win32gui.GetForegroundWindow()
+        target_thread = win32process.GetWindowThreadProcessId(hwnd)[0]
+        fg_thread = win32process.GetWindowThreadProcessId(fg_hwnd)[0] if fg_hwnd else 0
+        attached = []
+        for thread_id in {fg_thread, target_thread}:
+            if thread_id and thread_id != current_thread and user32.AttachThreadInput(current_thread, thread_id, True):
+                attached.append(thread_id)
+        try:
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.SetForegroundWindow(hwnd)
+        finally:
+            for thread_id in attached:
+                user32.AttachThreadInput(current_thread, thread_id, False)
+        if _is_foreground(hwnd):
+            return "foreground"
+    except Exception:
+        pass
+
+    # 4) Last resort: toggle topmost so the window is above its neighbours
+    #    even if keyboard focus could not be moved.
+    try:
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+        win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+        win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+        return "topmost"
+    except Exception:
+        return "none"
+
+
 def focus_window(title: Optional[str] = None, handle: Optional[int] = None) -> str:
     """Bring a window to the foreground. Fuzzy-match title if provided."""
     if not HAS_WIN32:
@@ -229,8 +309,27 @@ def focus_window(title: Optional[str] = None, handle: Optional[int] = None) -> s
         # Restore if minimized
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
-        return f"Focused window handle={hwnd} title='{win32gui.GetWindowText(hwnd)}'"
+
+        outcome = _bring_to_foreground(hwnd)
+        window_title = win32gui.GetWindowText(hwnd)
+        if outcome == "foreground":
+            return f"Focused window handle={hwnd} title='{window_title}'"
+
+        foreground = win32gui.GetForegroundWindow()
+        try:
+            foreground_title = win32gui.GetWindowText(foreground)
+        except Exception:
+            foreground_title = "?"
+        if outcome == "topmost":
+            return (
+                f"Raised window handle={hwnd} title='{window_title}' above other windows, but it did not become "
+                f"the foreground window (foreground is handle={foreground} title='{foreground_title}')"
+            )
+        return (
+            f"Failed to bring window handle={hwnd} title='{window_title}' to the foreground "
+            f"(foreground is handle={foreground} title='{foreground_title}'); "
+            "the window may be on another virtual desktop or covered by an always-on-top window"
+        )
     except Exception as e:
         return f"Failed to focus: {e}"
 
