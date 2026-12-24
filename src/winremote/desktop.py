@@ -67,6 +67,188 @@ def _get_system_language() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Keyboard shortcuts (layout-independent VK combinations via SendInput)
+# ---------------------------------------------------------------------------
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+
+_VK_CONTROL = 0x11
+_VK_MENU = 0x12
+_VK_SHIFT = 0x10
+_VK_LWIN = 0x5B
+_VK_RWIN = 0x5C
+_VK_RETURN = 0x0D
+_VK_TAB = 0x09
+_VK_DELETE = 0x2E
+
+_VK_NAMES = {
+    "ctrl": _VK_CONTROL,
+    "control": _VK_CONTROL,
+    "alt": _VK_MENU,
+    "shift": _VK_SHIFT,
+    "win": _VK_LWIN,
+    "winleft": _VK_LWIN,
+    "winright": _VK_RWIN,
+    "enter": _VK_RETURN,
+    "return": _VK_RETURN,
+    "tab": _VK_TAB,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "backspace": 0x08,
+    "bs": 0x08,
+    "delete": _VK_DELETE,
+    "del": _VK_DELETE,
+    "insert": 0x2D,
+    "ins": 0x2D,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pgup": 0x21,
+    "pagedown": 0x22,
+    "pgdn": 0x22,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "capslock": 0x14,
+    "printscreen": 0x2C,
+    "prtsc": 0x2C,
+    "pause": 0x13,
+    "apps": 0x5D,
+    "menu": 0x5D,
+}
+_VK_NAMES.update({f"f{i}": 0x6F + i for i in range(1, 25)})
+
+# OEM keys (US layout positions) for single-character shortcuts such as "ctrl+/".
+_VK_PUNCTUATION = {
+    "-": 0xBD,
+    "=": 0xBB,
+    ",": 0xBC,
+    ".": 0xBE,
+    "/": 0xBF,
+    "\\": 0xDC,
+    ";": 0xBA,
+    "'": 0xDE,
+    "[": 0xDB,
+    "]": 0xDD,
+    "`": 0xC0,
+}
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def _get_user32() -> object:
+    """Return the Win32 user32 DLL, or None when running outside Windows."""
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    try:
+        return win_dll("user32", use_last_error=True)
+    except OSError:
+        return None
+
+
+_USER32 = _get_user32()
+
+
+def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+    event = _INPUT()
+    event.type = _INPUT_KEYBOARD
+    event.u.ki.wVk = vk
+    event.u.ki.wScan = scan
+    event.u.ki.dwFlags = flags
+    event.u.ki.time = 0
+    event.u.ki.dwExtraInfo = None
+    return event
+
+
+def _send_inputs(events: list[_INPUT]) -> None:
+    """Send keyboard events through SendInput, raising if any were dropped."""
+    if _USER32 is None:
+        raise RuntimeError("SendInput is only available on Windows")
+    array = (_INPUT * len(events))(*events)
+    sent = _USER32.SendInput(len(events), array, ctypes.sizeof(_INPUT))
+    if sent != len(events):
+        raise OSError(f"SendInput sent {sent}/{len(events)} events (winerror {ctypes.get_last_error()})")
+
+
+def _shortcut_vk(token: str) -> int:
+    """Map one shortcut token (``ctrl``, ``a``, ``f4``) to a virtual-key code."""
+    name = token.strip().lower()
+    if name in _VK_NAMES:
+        return _VK_NAMES[name]
+    if len(name) == 1:
+        if name.isascii() and name.isalpha():
+            return ord(name.upper())
+        if name.isdigit():
+            return ord(name)
+        if name in _VK_PUNCTUATION:
+            return _VK_PUNCTUATION[name]
+    raise ValueError(f"unknown key name: {token!r}")
+
+
+def hotkey(keys: str) -> list[str]:
+    """Execute a keyboard shortcut such as ``ctrl+c``, ``alt+tab`` or ``win+r``.
+
+    On Windows the combination is sent through SendInput using virtual-key
+    codes, so Latin-letter shortcuts work on any keyboard layout. pyautogui's
+    ``hotkey`` maps printable characters with ``VkKeyScanA`` at import time,
+    which yields an invalid code for Latin letters while a non-Latin layout
+    (e.g. Russian) is active, so ``ctrl+a``/``ctrl+v``/``win+r`` silently do
+    nothing. Outside Windows (e.g. unit tests) pyautogui remains the fallback.
+
+    Args:
+        keys: Shortcut string with tokens separated by ``+``.
+
+    Returns:
+        The parsed key tokens (lowercased).
+    """
+    parts = [part.strip().lower() for part in keys.split("+")]
+    if not parts or any(not part for part in parts):
+        raise ValueError(f"invalid shortcut: {keys!r}")
+    vks = [_shortcut_vk(part) for part in parts]
+
+    if _USER32 is not None:
+        events = [_key_event(vk=vk) for vk in vks]
+        events += [_key_event(vk=vk, flags=_KEYEVENTF_KEYUP) for vk in reversed(vks)]
+        _send_inputs(events)
+        return parts
+
+    # Fallback outside Windows: best-effort pyautogui.
+    pyautogui.hotkey(*parts)
+    return parts
+
+
+# ---------------------------------------------------------------------------
 # Window info
 # ---------------------------------------------------------------------------
 

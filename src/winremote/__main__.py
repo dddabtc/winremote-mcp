@@ -369,12 +369,14 @@ def Move(
 def Shortcut(keys: str) -> str:
     """Execute keyboard shortcut.
 
+    The combination is sent as virtual keys on Windows, so Latin-letter
+    shortcuts (ctrl+c, win+r, ...) work on any keyboard layout.
+
     Args:
         keys: Shortcut string, e.g. 'ctrl+c', 'alt+tab', 'win+e'.
     """
     try:
-        parts = [k.strip() for k in keys.lower().split("+")]
-        pyautogui.hotkey(*parts)
+        desktop.hotkey(keys)
         return f"Executed shortcut: {keys}"
     except Exception as e:
         raise ToolError(f"Shortcut error: {e}") from e
