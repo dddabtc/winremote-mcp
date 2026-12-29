@@ -68,7 +68,13 @@ class TestScrape:
 class TestApp:
     @patch("winremote.__main__.desktop")
     def test_app_launch(self, mock_desktop):
-        mock_desktop.launch_app.return_value = "Launched notepad"
+        mock_desktop.launch_app.return_value = {
+            "name": "notepad",
+            "pid": 123,
+            "handle": 0,
+            "state": None,
+            "error": "no window appeared within 8s",
+        }
         result = _call_tool("App", action="launch", name="notepad")
         assert "Launched" in result or "task:" in result
 
