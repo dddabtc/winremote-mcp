@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import base64
+import html
 import inspect
 import os
 import platform
+import re
+import shutil
 import subprocess
+import tempfile
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -38,6 +44,7 @@ from starlette.responses import JSONResponse, Response
 from winremote import __version__, desktop, network, ocr, process_mgr, recording, registry, services
 from winremote.config import discover_config_path, load_config
 from winremote.security import IPAllowlistMiddleware, is_loopback_bind_host, parse_ip_allowlist, validate_fetch_url
+from winremote.taskmanager import TaskStatus, normalize_task_id
 from winremote.taskmanager import manager as task_manager
 from winremote.tiers import ALL_TOOLS, TOOL_TIERS, get_tier_names, parse_tool_csv, resolve_enabled_tools
 
@@ -488,6 +495,524 @@ def App(
 # =========================== REMOTE MANAGEMENT ============================
 
 
+# ============================== Shell helpers ==============================
+
+_SHELL_BACKENDS = ("ps", "ps7", "cmd")
+_PS_SHELL_FLAGS = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+_PS_UTF8_DEFAULTS_PRELUDE = (
+    "$PSDefaultParameterValues['Out-File:Encoding']='utf8'; "
+    "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'; "
+    "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'; "
+    "$PSDefaultParameterValues['Get-Content:Encoding']='utf8'; "
+)
+_PS_MAJOR_CACHE: dict[str, int] = {}
+_CLIXML_STREAM_RE = re.compile(r'<S S="([^"]+)">(.*?)</S>', re.DOTALL)
+_CLIXML_ESCAPE_RE = re.compile(r"_x([0-9a-fA-F]{4})_")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _shell_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _console_output_cp():
+    """Return the shared console output code page as a Python codec name."""
+    # Children with redirected stdout emit text in the shared console's
+    # output code page; [Console]::OutputEncoding set inside a command
+    # persists there across Shell calls.
+    try:
+        import ctypes
+
+        cp = ctypes.windll.kernel32.GetConsoleOutputCP()
+        if cp:
+            return "utf-8" if cp == 65001 else "cp%d" % cp
+    except Exception:
+        pass
+    return None
+
+
+def _decode_win(data, hint=None) -> str:
+    """Decode subprocess output bytes without losing non-UTF-8 text."""
+    if not data:
+        return ""
+    if isinstance(data, str):
+        return data
+    # 1) clean UTF-8 always wins
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # 2) console code page hint: strict first...
+    if hint:
+        try:
+            return data.decode(hint)
+        except (UnicodeDecodeError, LookupError):
+            pass
+        # ...then near-miss: a few unknown bytes are kept as \xNN hex escapes.
+        try:
+            s = data.decode(hint, errors="backslashreplace")
+            if s.count("\\x") <= 8:
+                return s
+        except (LookupError, UnicodeDecodeError):
+            pass
+    # 3) blind fallbacks
+    for enc in ("cp866", "cp1251"):
+        if enc == hint:
+            continue
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    # 4) last resort: fewest escapes, unknown bytes as \xNN
+    best = None
+    for enc in ("utf-8", "cp866", "cp1251") + ((hint,) if hint else ()):
+        try:
+            s = data.decode(enc, errors="backslashreplace")
+        except (LookupError, UnicodeDecodeError):
+            continue
+        n = s.count("\\x")
+        if best is None or n < best[0]:
+            best = (n, s)
+    if best is not None:
+        return best[1]
+    return repr(data)
+
+
+def _clixml_unescape(text: str) -> str:
+    """Decode CLIXML XML entities and PowerShell's _xHHHH_ escapes."""
+    text = html.unescape(text)
+    return _CLIXML_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _decode_ps_stderr(data, hint=None) -> str:
+    """Decode PowerShell stderr, stripping CLIXML progress noise and ANSI codes.
+
+    PowerShell 5.1/2.0 emit CLIXML progress XML on stderr for -EncodedCommand;
+    PowerShell 5.1/7 also serialize errors/warnings as CLIXML <S S="..."> records.
+    Progress records are dropped, error/warning text is rendered as readable text.
+    """
+    text = _decode_win(data, hint)
+    if not text:
+        return ""
+    if "#< CLIXML" in text:
+        chunks = []
+        for stream, raw in _CLIXML_STREAM_RE.findall(text):
+            kind = (stream or "").strip().lower()
+            if kind == "progress":
+                continue
+            value = _strip_ansi(_clixml_unescape(raw))
+            if not value:
+                continue
+            if kind == "warning":
+                value = "WARNING: " + value
+            elif kind == "verbose":
+                value = "VERBOSE: " + value
+            elif kind == "debug":
+                value = "DEBUG: " + value
+            chunks.append(value)
+        if not chunks:
+            return ""
+        out = "".join(chunks)
+        if not out.endswith(("\n", "\r")):
+            out += "\n"
+        return out
+    return _strip_ansi(text)
+
+
+def _first_shell_executable(candidates: list[str], fallback: str, label: str) -> str:
+    looked = []
+    for cand in candidates:
+        if not cand:
+            continue
+        looked.append(cand)
+        if os.path.isfile(cand):
+            return cand
+    if _shell_is_windows():
+        found = shutil.which(fallback)
+        if found:
+            return found
+        looked.append(f"PATH:{fallback}")
+        raise ToolError(f"Shell error: {label} not found; looked at: {', '.join(looked)}")
+    return fallback
+
+
+def _resolve_shell_backend(backend: str) -> tuple[str, str]:
+    """Resolve the requested shell backend to (kind, executable) without relying on PATH first."""
+    name = (backend or "ps").strip().lower()
+    if name == "ps":
+        root = os.environ.get("SystemRoot") or r"C:\Windows"
+        candidates = [
+            os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            os.path.join(root, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe"),
+        ]
+        return "ps", _first_shell_executable(candidates, "powershell", "Windows PowerShell 5.1 (powershell.exe)")
+    if name == "ps7":
+        pf = os.environ.get("ProgramFiles") or os.environ.get("ProgramW6432") or r"C:\Program Files"
+        pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        local = os.environ.get("LOCALAPPDATA") or ""
+        candidates = [
+            os.path.join(pf, "PowerShell", "7", "pwsh.exe"),
+            os.path.join(pf, "PowerShell", "7-preview", "pwsh.exe"),
+            os.path.join(pf86, "PowerShell", "7", "pwsh.exe"),
+            os.path.join(local, "Microsoft", "WindowsApps", "pwsh.exe") if local else "",
+        ]
+        return "ps", _first_shell_executable(candidates, "pwsh", "PowerShell 7 (pwsh.exe)")
+    if name == "cmd":
+        root = os.environ.get("SystemRoot") or r"C:\Windows"
+        candidates = [
+            os.path.join(root, "System32", "cmd.exe"),
+            os.environ.get("COMSPEC") or "",
+        ]
+        return "cmd", _first_shell_executable(candidates, "cmd", "cmd.exe")
+    raise ToolError(f"Shell error: unknown backend {backend!r}; expected one of: {', '.join(_SHELL_BACKENDS)}")
+
+
+def _default_shell_working_directory() -> str:
+    """Return the default working directory: the server user's temp/AppData temp folder."""
+    candidates = []
+    for key in ("TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value:
+            candidates.append(value)
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(os.path.join(local, "Temp"))
+    candidates.append(tempfile.gettempdir())
+    for raw in candidates:
+        path = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+        if os.path.isdir(path):
+            return path
+        try:
+            os.makedirs(path, exist_ok=True)
+            if os.path.isdir(path):
+                return path
+        except OSError:
+            continue
+    return os.path.abspath(tempfile.gettempdir())
+
+
+def _resolve_shell_working_directory(working_directory: str, cwd: str) -> str:
+    """Resolve working_directory (preferred) / legacy cwd alias / default %TEMP%."""
+    raw = (working_directory or cwd or "").strip()
+    if raw:
+        path = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+        if not os.path.isdir(path):
+            raise ToolError(f"Shell error: working_directory not found or not a directory: {raw}")
+        return path
+    return _default_shell_working_directory()
+
+
+def _encode_ps_command(command: str) -> str:
+    """Encode a PowerShell command for -EncodedCommand (base64 of UTF-16LE)."""
+    return base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+
+
+def _powershell_major_version(executable: str) -> int:
+    """Return the major PowerShell version for executable (cached per process)."""
+    cached = _PS_MAJOR_CACHE.get(executable)
+    if cached is not None:
+        return cached
+    if not _shell_is_windows():
+        return 5
+    major = 0
+    try:
+        probe = subprocess.run(
+            [
+                executable,
+                *_PS_SHELL_FLAGS,
+                "-EncodedCommand",
+                _encode_ps_command("$PSVersionTable.PSVersion.Major"),
+            ],
+            capture_output=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+        out = _decode_win(probe.stdout or b"", _console_output_cp())
+        if out.strip():
+            major = int(out.strip().splitlines()[-1].strip())
+    except Exception:
+        major = 0
+    if major > 0:
+        _PS_MAJOR_CACHE[executable] = major
+    return major
+
+
+def _require_ps_utf8_defaults_support(executable: str) -> None:
+    """Raise a clear ToolError when the resolved PowerShell cannot use $PSDefaultParameterValues."""
+    major = _powershell_major_version(executable)
+    if major >= 3:
+        return
+    if major == 2:
+        raise ToolError(
+            "Shell error: utf8_defaults is not supported on PowerShell 2.0 "
+            "(requires PowerShell 3.0+ / $PSDefaultParameterValues); "
+            "use explicit -Encoding UTF8 or write UTF-8 files with BOM"
+        )
+    raise ToolError(
+        f"Shell error: utf8_defaults requires PowerShell 3.0+; could not determine PowerShell version for {executable}"
+    )
+
+
+def _looks_like_unc(path: str) -> bool:
+    return path.startswith("\\\\") or path.startswith("//")
+
+
+def _build_shell_invocation(
+    kind: str,
+    executable: str,
+    command: str,
+    workdir: str,
+    utf8_defaults: bool = False,
+) -> tuple[list[str] | str, str]:
+    """Build (subprocess args, cwd) for the selected backend."""
+    if kind == "cmd":
+        if _looks_like_unc(workdir):
+            # cmd.exe cannot cd /d to a UNC path (it warns and keeps the old cwd);
+            # pushd temporarily maps a drive so relative paths work.
+            cmdline = f'"{executable}" /d /c pushd "{workdir}" & {command}'
+            return cmdline, _default_shell_working_directory()
+        return f'"{executable}" /d /c {command}', workdir
+    ps_command = (_PS_UTF8_DEFAULTS_PRELUDE + command) if utf8_defaults else command
+    return [executable, *_PS_SHELL_FLAGS, "-EncodedCommand", _encode_ps_command(ps_command)], workdir
+
+
+@dataclass(frozen=True)
+class _ShellSpec:
+    args: list[str] | str
+    cwd: str
+    timeout: int
+    backend: str  # resolved kind: "ps" or "cmd"
+
+
+_SHELL_OUTPUT_RAW_CAP = 256 * 1024
+_SHELL_OUTPUT_MAX_CHARS = 100_000
+
+
+def _effective_shell_timeout(timeout: int | None, background: bool) -> int:
+    """Command execution timeout: 30s foreground / 90s background when omitted; 0 = unlimited."""
+    if timeout is None:
+        return 90 if background else 30
+    try:
+        return int(timeout)
+    except (TypeError, ValueError):
+        raise ToolError("Shell error: timeout must be an integer number of seconds (0 = no limit)") from None
+
+
+def _fmt_shell_timeout(timeout: int) -> str:
+    return "unlimited" if timeout <= 0 else f"{timeout}s"
+
+
+def _spawn_shell_process(args: list[str] | str, cwd: str):
+    return subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        cwd=cwd,
+    )
+
+
+def _kill_process_tree(proc) -> None:
+    pid = getattr(proc, "pid", None)
+    if pid and _shell_is_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _read_stream(stream, buf: bytearray, cap: int, task, truncated_attr: str) -> None:
+    """Drain a pipe into buf (capped), marking truncation without blocking the child."""
+    if stream is None:
+        return
+    exceeded = False
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(buf) < cap:
+                room = cap - len(buf)
+                if len(chunk) > room:
+                    buf.extend(chunk[:room])
+                    exceeded = True
+                else:
+                    buf.extend(chunk)
+            else:
+                exceeded = True
+    except Exception:
+        pass
+    if exceeded:
+        setattr(task, truncated_attr, True)
+
+
+def _truncate_shell_output(text: str, truncated: bool = False) -> str:
+    if truncated or len(text) > _SHELL_OUTPUT_MAX_CHARS:
+        return text[:_SHELL_OUTPUT_MAX_CHARS] + "\n[... truncated at 100KB]"
+    return text
+
+
+def _decode_shell_stream(stream_name: str, raw: bytes, backend: str, hint: str | None) -> str:
+    if backend == "cmd":
+        return _decode_win(raw, hint)
+    if stream_name == "stderr":
+        return _decode_ps_stderr(raw, hint)
+    return _decode_win(raw, hint)
+
+
+def _shell_task_snapshot(task) -> tuple[str, str]:
+    """Return (stdout, stderr) for a Shell task, including partial output while running."""
+    if task._done_event.is_set():
+        return task.stdout, task.stderr
+    hint = task.enc_hint or _console_output_cp()
+    stdout = _truncate_shell_output(
+        _decode_shell_stream("stdout", bytes(task.raw_stdout), task.backend or "ps", hint),
+        task.stdout_truncated,
+    ).rstrip("\r\n")
+    stderr = _truncate_shell_output(
+        _decode_shell_stream("stderr", bytes(task.raw_stderr), task.backend or "ps", hint),
+        task.stderr_truncated,
+    ).rstrip("\r\n")
+    return stdout, stderr
+
+
+def _shell_result_text(task, stdout: str = "", stderr: str = "", footer: str = "") -> str:
+    parts = []
+    if stdout:
+        parts.append(stdout.rstrip("\r\n"))
+    if stderr:
+        err = stderr.rstrip("\r\n")
+        parts.append(f"[STDERR] {err}")
+    if footer:
+        parts.append(footer)
+    body = "\n".join(parts).strip() or "(no output)"
+    return f"[task:{task.task_id}] {body}"
+
+
+def _shell_error_text(base: str, stdout: str = "", stderr: str = "") -> str:
+    """Format a Shell error with partial stdout/stderr (no task id)."""
+    parts = []
+    if stdout:
+        parts.append(stdout.rstrip("\r\n"))
+    if stderr:
+        err = stderr.rstrip("\r\n")
+        parts.append(f"[STDERR] {err}")
+    parts.append(base)
+    return "\n".join(parts).strip()
+
+
+def _run_shell_task(task, spec: _ShellSpec) -> None:
+    """Worker: acquire SHELL slot, run process, capture output, finalize task."""
+    timed_out = False
+    try:
+        if not task_manager.acquire_slot(task):
+            task_manager.finish_task(task, TaskStatus.CANCELLED, error="cancelled before execution")
+            return
+        if task.is_cancelled:
+            task_manager.finish_task(task, TaskStatus.CANCELLED, error="cancelled before execution")
+            return
+        task.enc_hint = _console_output_cp()
+        try:
+            proc = _spawn_shell_process(spec.args, spec.cwd)
+        except Exception as exc:
+            task_manager.finish_task(task, TaskStatus.FAILED, error=f"Shell error: {exc}", stdout="", stderr="")
+            return
+        task.process = proc
+        task.pid = getattr(proc, "pid", None)
+        task.stop_callback = lambda: _kill_process_tree(proc)
+        task_manager.mark_running(task)
+        out_thread = threading.Thread(
+            target=_read_stream,
+            args=(getattr(proc, "stdout", None), task.raw_stdout, _SHELL_OUTPUT_RAW_CAP, task, "stdout_truncated"),
+            daemon=True,
+        )
+        err_thread = threading.Thread(
+            target=_read_stream,
+            args=(getattr(proc, "stderr", None), task.raw_stderr, _SHELL_OUTPUT_RAW_CAP, task, "stderr_truncated"),
+            daemon=True,
+        )
+        out_thread.start()
+        err_thread.start()
+        deadline = (time.time() + spec.timeout) if spec.timeout > 0 else None
+        while True:
+            if task.is_cancelled:
+                _kill_process_tree(proc)
+                break
+            wait_for = 0.2
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    timed_out = True
+                    _kill_process_tree(proc)
+                    break
+                wait_for = min(wait_for, remaining)
+            try:
+                proc.wait(timeout=wait_for)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        out_thread.join(timeout=3)
+        err_thread.join(timeout=3)
+        hint = _console_output_cp() or task.enc_hint
+        task.enc_hint = hint
+        stdout = _truncate_shell_output(
+            _decode_shell_stream("stdout", bytes(task.raw_stdout), spec.backend, hint),
+            task.stdout_truncated,
+        ).rstrip("\r\n")
+        stderr = _truncate_shell_output(
+            _decode_shell_stream("stderr", bytes(task.raw_stderr), spec.backend, hint),
+            task.stderr_truncated,
+        ).rstrip("\r\n")
+        rc = getattr(proc, "returncode", None)
+        if task.is_cancelled:
+            task_manager.finish_task(
+                task, TaskStatus.CANCELLED, error="stopped", exit_code=rc, stdout=stdout, stderr=stderr
+            )
+        elif timed_out:
+            task_manager.finish_task(
+                task,
+                TaskStatus.TIMED_OUT,
+                error=f"Command timed out after {spec.timeout}s",
+                exit_code=rc,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        elif rc == 0:
+            task_manager.finish_task(task, TaskStatus.COMPLETED, exit_code=rc, stdout=stdout, stderr=stderr)
+        else:
+            task_manager.finish_task(
+                task,
+                TaskStatus.FAILED,
+                error=f"exit code {rc}",
+                exit_code=rc,
+                stdout=stdout,
+                stderr=stderr,
+            )
+    except Exception as exc:
+        stdout, stderr = _shell_task_snapshot(task)
+        task_manager.finish_task(task, TaskStatus.FAILED, error=f"Shell error: {exc}", stdout=stdout, stderr=stderr)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Shell",
@@ -495,34 +1020,101 @@ def App(
         openWorldHint=True,
     )
 )
-def Shell(command: str, timeout: int = 30, cwd: str = "") -> str:
-    """Execute a PowerShell command.
+def Shell(
+    command: str,
+    timeout: int | None = None,
+    working_directory: str = "",
+    backend: str = "ps",
+    cwd: str = "",
+    utf8_defaults: bool = False,
+    background: bool = False,
+) -> str:
+    """Execute a command using the selected Windows shell backend.
 
     Args:
-        command: PowerShell command to execute.
-        timeout: Timeout in seconds (default 30).
-        cwd: Working directory. If provided, the command runs inside that directory.
+        command: Command to execute (PowerShell syntax for ps/ps7, cmd.exe syntax for cmd).
+        timeout: Command execution timeout in seconds. Default: 30 for foreground calls, 90 for
+            background calls. Use 0 for no command timeout. Queue/slot wait is not counted.
+        working_directory: Directory to run in. Defaults to the server user's temp folder
+            (%TEMP%, usually %LOCALAPPDATA%\\Temp).
+        backend: Shell backend: "ps" (Windows PowerShell 5.1, default), "ps7" (PowerShell 7 / pwsh),
+            or "cmd" (cmd.exe).
+        cwd: Legacy alias for working_directory (used only when working_directory is empty).
+        utf8_defaults: When True, make PowerShell file cmdlets and redirections default to UTF-8
+            (Out-File, Set-Content, Add-Content, Get-Content). Requires PowerShell 3.0+ (PS5.1/PS7);
+            PS2.0 and cmd raise an error. Default False keeps native PowerShell defaults.
+        background: When True, start the command in the background and return immediately with its
+            task id. Use GetTaskStatus(task_id) for status/stdout/stderr and CancelTask(task_id) to
+            stop the process tree.
+
+    Notes:
+        - ps/ps7 run with -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass and pass the
+          command via -EncodedCommand (base64 UTF-16LE); interactive prompts (Read-Host, etc.) fail
+          under -NonInteractive.
+        - ps7 is located via explicit install paths (not PATH) and requires PowerShell 7 to be installed.
+        - cmd runs cmd.exe /d /c and preserves native exit codes; UNC working directories use pushd.
+        - Foreground calls wait up to the MCP tool timeout (env WINREMOTE_MCP_TOOL_TIMEOUT_MS, default
+          59s); if it expires, the command keeps running in the background and the response includes
+          its task id. Command timeouts (the timeout argument) kill the process tree and raise a
+          ToolError that includes any partial stdout/stderr.
     """
     try:
-        if cwd:
-            safe_cwd = cwd.replace("'", "''")
-            command = f"Set-Location -LiteralPath '{safe_cwd}'; {command}"
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", command],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        kind, executable = _resolve_shell_backend(backend)
+        if utf8_defaults:
+            if kind != "ps":
+                raise ToolError("Shell error: utf8_defaults is only supported for PowerShell backends (ps, ps7)")
+            _require_ps_utf8_defaults_support(executable)
+        workdir = _resolve_shell_working_directory(working_directory, cwd)
+        effective_timeout = _effective_shell_timeout(timeout, background)
+        args, run_cwd = _build_shell_invocation(kind, executable, command, workdir, utf8_defaults=utf8_defaults)
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise ToolError(f"Shell error: {exc}") from exc
+    normalized_backend = (backend or "ps").strip().lower()
+    task = task_manager.create_task(
+        "Shell",
+        managed=True,
+        command=command,
+        backend=normalized_backend,
+        background=bool(background),
+    )
+    spec = _ShellSpec(args=args, cwd=run_cwd, timeout=effective_timeout, backend=kind)
+    task_manager.start_worker(task, lambda t: _run_shell_task(t, spec))
+    if background:
+        return (
+            f"[task:{task.task_id}] started in background (backend={normalized_backend}, "
+            f"timeout={_fmt_shell_timeout(effective_timeout)}); task id: {task.task_id}; "
+            f"use GetTaskStatus('{task.task_id}') or CancelTask('{task.task_id}')"
         )
-        output = result.stdout
-        if result.stderr:
-            output += f"\n[STDERR] {result.stderr}"
-        if result.returncode != 0:
-            output += f"\n[Exit code: {result.returncode}]"
-        return output.strip() or "(no output)"
-    except subprocess.TimeoutExpired as e:
-        raise ToolError(f"Command timed out after {timeout}s") from e
-    except Exception as e:
-        raise ToolError(f"Shell error: {e}") from e
+    timeout_ms = task_manager.mcp_tool_timeout_ms
+    wait_seconds = None if timeout_ms <= 0 else timeout_ms / 1000.0
+    if not task._done_event.wait(timeout=wait_seconds):
+        out, err = _shell_task_snapshot(task)
+        secs = f"{wait_seconds:g}"
+        parts = [
+            f"[task:{task.task_id}] MCP tool timeout expired after {secs}s; task id: {task.task_id}; "
+            f"still active (status={task.status.value}, pid={task.pid}); use GetTaskStatus('{task.task_id}') or "
+            f"CancelTask('{task.task_id}')"
+        ]
+        if out:
+            parts.append(out.rstrip("\r\n"))
+        if err:
+            err_line = err.rstrip("\r\n")
+            parts.append(f"[STDERR] {err_line}")
+        return "\n".join(parts)
+    out, err = _shell_task_snapshot(task)
+    if task.status == TaskStatus.COMPLETED:
+        return _shell_result_text(task, out, err)
+    if task.status == TaskStatus.FAILED:
+        if task.exit_code is not None:
+            return _shell_result_text(task, out, err, f"[Exit code: {task.exit_code}]")
+        raise ToolError(_shell_error_text(task.error or "Shell error", out, err))
+    if task.status == TaskStatus.TIMED_OUT:
+        raise ToolError(_shell_error_text(task.error or f"Command timed out after {effective_timeout}s", out, err))
+    if task.status == TaskStatus.CANCELLED:
+        return _shell_result_text(task, out, err, "Cancelled during execution")
+    raise ToolError(_shell_error_text(task.error or f"Shell task ended with status {task.status.value}", out, err))
 
 
 @mcp.tool(
@@ -914,6 +1506,36 @@ def Scrape(url: str) -> str:
 # ============================== FILE OPERATIONS ============================
 
 
+_BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = (
+    (b"\xef\xbb\xbf", "utf-8-sig"),
+    (b"\xff\xfe\x00\x00", "utf-32"),
+    (b"\x00\x00\xfe\xff", "utf-32"),
+    (b"\xff\xfe", "utf-16"),
+    (b"\xfe\xff", "utf-16"),
+)
+
+
+def _detect_bom_encoding(data: bytes) -> str | None:
+    """Return a BOM-stripping codec name for UTF-8/UTF-16/UTF-32 BOMs, else None."""
+    for bom, codec in _BOM_ENCODINGS:
+        if data.startswith(bom):
+            return codec
+    return None
+
+
+def _decode_text_bytes(data: bytes, encoding: str) -> str:
+    """Decode file bytes, auto-detecting and stripping UTF BOMs for default/'auto' encodings."""
+    enc = (encoding or "utf-8").strip()
+    lower = enc.lower()
+    if lower in ("", "auto", "utf-8", "utf8", "utf-8-sig"):
+        codec = _detect_bom_encoding(data)
+        if codec is None:
+            codec = "utf-8-sig" if lower == "utf-8-sig" else "utf-8"
+    else:
+        codec = enc
+    return data.decode(codec, errors="replace")
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="FileRead",
@@ -926,7 +1548,9 @@ def FileRead(path: str, encoding: str = "utf-8") -> str:
 
     Args:
         path: File path.
-        encoding: Text encoding (default utf-8). Use 'binary' for base64 output.
+        encoding: Text encoding (default "utf-8"; "auto" is an alias). With the default/"auto",
+            UTF-8, UTF-16 and UTF-32 BOMs are auto-detected and stripped. Explicit encodings
+            (e.g. "cp1251", "utf-16-le") are used as-is. Use "binary" for base64 output.
     """
     try:
         p = Path(path)
@@ -936,7 +1560,7 @@ def FileRead(path: str, encoding: str = "utf-8") -> str:
             data = p.read_bytes()
             return base64.b64encode(data).decode()
         else:
-            text = p.read_text(encoding=encoding, errors="replace")
+            text = _decode_text_bytes(p.read_bytes(), encoding)
             if len(text) > 100000:
                 text = text[:100000] + "\n\n[... truncated at 100KB]"
             return text
@@ -1586,11 +2210,21 @@ def CancelTask(task_id: str) -> str:
     """Cancel a running or pending task by its task ID.
 
     Args:
-        task_id: The task ID returned when the tool was invoked (e.g. from [task:abc123]).
+        task_id: The task ID returned when the tool was invoked (raw id, "task:<id>" or "[task:<id>] ...").
     """
     result = task_manager.cancel_task(task_id)
     if "error" in result:
         raise ToolError(f"Cancel failed: {result['error']}")
+    if result.get("managed"):
+        tid = result["task_id"]
+        tool_name = result["tool_name"]
+        if result["status"] == "cancelled":
+            if result.get("was_running"):
+                return f"Stopped task {tid} ({tool_name}) — process tree killed"
+            return f"Cancelled pending task {tid} ({tool_name})"
+        if result["status"] == "cancelling":
+            return f"Stopping task {tid} ({tool_name}) — kill signal sent; check GetTaskStatus('{tid}')"
+        return f"Cancelled task {tid} ({tool_name})"
     return f"Cancelled task {task_id} ({result['tool_name']})"
 
 
@@ -1599,15 +2233,23 @@ def GetTaskStatus(task_id: str = "") -> str:
     """Get status of a specific task or list recent tasks.
 
     Args:
-        task_id: If provided, get status of this task. If empty, list recent tasks.
+        task_id: If provided, get status of this task (raw id, "task:<id>" or "[task:<id>] ...").
+            For completed Shell tasks the JSON includes status, exit_code, stdout and stderr.
+            If empty, list recent tasks.
     """
     import json
 
     if task_id:
-        info = task_manager.get_task(task_id)
-        if info is None:
-            raise ToolError(f"Task {task_id} not found")
-        return json.dumps(info, indent=2)
+        tid = normalize_task_id(task_id)
+        task = task_manager.get_task_model(tid)
+        if task is None:
+            raise ToolError(f"Task {tid} not found")
+        info = task.to_dict()
+        if task.managed:
+            stdout, stderr = _shell_task_snapshot(task)
+            info["stdout"] = stdout
+            info["stderr"] = stderr
+        return json.dumps(info, indent=2, ensure_ascii=False)
     tasks = task_manager.list_tasks()
     if not tasks:
         return "No tasks in history."
@@ -1615,7 +2257,8 @@ def GetTaskStatus(task_id: str = "") -> str:
     for t in tasks[:20]:
         dur = f" ({t['duration']}s)" if t["duration"] is not None else ""
         err = f" — {t['error']}" if t.get("error") else ""
-        lines.append(f"  [{t['task_id']}] {t['tool_name']} → {t['status']}{dur}{err}")
+        cmd = f" — {t['command'][:100]!r}" if t.get("command") else ""
+        lines.append(f"  [{t['task_id']}] {t['tool_name']} → {t['status']}{dur}{err}{cmd}")
     return "\n".join(lines)
 
 
@@ -1631,7 +2274,12 @@ def GetRunningTasks() -> str:
     lines = [f"Active tasks ({len(all_active)}):"]
     for t in all_active:
         dur = f" ({t['duration']}s)" if t["duration"] is not None else ""
-        lines.append(f"  [{t['task_id']}] {t['tool_name']} [{t['category']}] {t['status']}{dur}")
+        extra = ""
+        if t.get("pid") is not None:
+            extra += f" pid={t['pid']}"
+        if t.get("command"):
+            extra += f" cmd={t['command'][:100]!r}"
+        lines.append(f"  [{t['task_id']}] {t['tool_name']} [{t['category']}] {t['status']}{dur}{extra}")
     return "\n".join(lines)
 
 
@@ -1691,7 +2339,8 @@ def _remove_tool(name: str) -> None:
 def _wrap_all_tools():
     """Wrap all registered MCP tools with task manager for error resilience + concurrency."""
     # Skip wrapping the task management tools themselves
-    skip = {"CancelTask", "GetTaskStatus", "GetRunningTasks"}
+    # Shell manages its own task (background / tool timeout / stop process tree).
+    skip = {"CancelTask", "GetTaskStatus", "GetRunningTasks", "Shell"}
     for name, tool in _get_registered_tools().items():
         if name in skip:
             continue

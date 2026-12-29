@@ -37,6 +37,78 @@ export WINREMOTE_AUTH_KEY=my-secret-key
 winremote-mcp --host 0.0.0.0
 ```
 
+Per-category concurrency limits can be overridden with environment variables
+(defaults: `DESKTOP=1`, `FILE=5`, `QUERY=10`, `SHELL=10`, `NETWORK=5`). Values
+must be positive integers and are read once at startup:
+
+```bash
+# Allow up to 5 concurrent Shell (and Scrape) calls instead of 10
+set CATEGORY_LIMITS_SHELL=5
+winremote-mcp --host 0.0.0.0
+```
+
+Available variables: `CATEGORY_LIMITS_DESKTOP`, `CATEGORY_LIMITS_FILE`,
+`CATEGORY_LIMITS_QUERY`, `CATEGORY_LIMITS_SHELL`, `CATEGORY_LIMITS_NETWORK`.
+Unset or empty variables fall back to the defaults; invalid values abort startup
+with a clear error.
+
+Foreground Shell calls also respect `WINREMOTE_MCP_TOOL_TIMEOUT_MS` (milliseconds,
+default **59000**, `0` disables): it is the maximum time a foreground `Shell` call
+waits before returning control. With a 60 s MCP bridge timeout, 59 s leaves a
+1–2 s margin. Set it in `start_mcp.bat` (or the service environment) before
+starting the server:
+
+```bat
+set WINREMOTE_MCP_TOOL_TIMEOUT_MS=59000
+set CATEGORY_LIMITS_SHELL=10
+```
+
+### Background Shell tasks
+
+For long-running commands use `Shell(..., background=true)`; it returns immediately
+with a task ID (`[task:<id>] started in background ...`). The default command
+timeout in background mode is 90 s (`timeout=0` disables it).
+
+- `GetTaskStatus(task_id)` — status plus `exit_code`, `stdout`, `stderr` (also
+  accepts `task:<id>` / `[task:<id>] ...`; partial output is available while
+  running).
+- `CancelTask(task_id)` — stops a running Shell task (kills the process tree) or
+  cancels a pending (queued) one.
+- `GetRunningTasks()` — lists pending/running tasks with PID and command.
+- If a **foreground** Shell call exceeds `WINREMOTE_MCP_TOOL_TIMEOUT_MS`, it is not
+  killed: the response says `MCP tool timeout expired after Ns; task id: <id> ...`
+  and the command keeps running as a task; use `GetTaskStatus` / `CancelTask`.
+- If the `timeout` argument expires, the process tree is killed and a `ToolError`
+  with partial stdout/stderr and `Command timed out after Ns` is returned (no task
+  ID in the error).
+- Background and foreground Shell calls share the SHELL pool
+  (`CATEGORY_LIMITS_SHELL`, default 10); excess background tasks wait as `pending`.
+
+### Encoding without system-wide UTF-8
+
+Windows does not need the system-wide "Beta: Use Unicode UTF-8" option for
+winremote: `Shell` sends commands as Unicode (`-EncodedCommand` / raw command line)
+and decodes output from UTF-8, the console code page, CP866, or CP1251.
+
+- **PowerShell 5.1 defaults are not UTF-8** on a default Russian Windows
+  (`Set-Content` → CP1251, `Out-File`/`>` → UTF-16LE, `Get-Content` reads UTF-8
+  without BOM as CP1251, `.ps1` without BOM is parsed as CP1251). Pass
+  `utf8_defaults=true` to `Shell` to make `Out-File`, `Set-Content`,
+  `Add-Content` and `Get-Content` default to UTF-8 in that call. PS5.1 then
+  writes UTF-8 with BOM; PowerShell 7 writes UTF-8 without BOM by default.
+  `$PSDefaultParameterValues` requires PowerShell 3.0+: `utf8_defaults=true`
+  raises a tool error on PowerShell 2.0 (e.g. w7) — use explicit `-Encoding`
+  or BOM files there. `cmd` has no such switch; keep its native CP866 output
+  (decoded automatically) or write files via PowerShell/`FileWrite`.
+- **Scripts:** on PowerShell 5.1 save `.ps1` with UTF-8 BOM (e.g.
+  `FileWrite(..., encoding="utf-8-sig")`) or use PowerShell 7, which reads
+  UTF-8 without BOM. PowerShell 2.0 also needs BOM or ASCII.
+- **Files:** `FileWrite` defaults to UTF-8; `FileRead` auto-detects and strips
+  UTF-8/UTF-16/UTF-32 BOMs for the default (`"utf-8"`) or `"auto"` encoding,
+  and uses explicit encodings as-is. `Get-Content`/`Set-Content` on PS5.1
+  read/write UTF-8 when `utf8_defaults=true`; without it pass `-Encoding UTF8`
+  explicitly.
+
 ## MCP Client Configuration
 
 ### Claude Desktop

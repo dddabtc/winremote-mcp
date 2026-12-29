@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 from fastmcp.exceptions import ToolError
 
-from winremote.taskmanager import TaskManager, TaskStatus, ToolCategory
+from winremote.taskmanager import (
+    _DEFAULT_CATEGORY_LIMITS,
+    TaskManager,
+    TaskStatus,
+    ToolCategory,
+    _load_category_limits,
+    _load_mcp_tool_timeout_ms,
+)
 
 
 class TestTaskManager:
@@ -91,3 +98,108 @@ class TestTaskManager:
         assert TOOL_CATEGORIES["Shell"] == ToolCategory.SHELL
         assert TOOL_CATEGORIES["Ping"] == ToolCategory.NETWORK
         assert TOOL_CATEGORIES["FileRead"] == ToolCategory.FILE
+
+
+class TestCategoryLimitsEnv:
+    def test_defaults_without_env(self):
+        limits = _load_category_limits({})
+        assert limits == _DEFAULT_CATEGORY_LIMITS
+        assert limits[ToolCategory.DESKTOP] == 1
+        assert limits[ToolCategory.FILE] == 5
+        assert limits[ToolCategory.QUERY] == 10
+        assert limits[ToolCategory.SHELL] == 10
+        assert limits[ToolCategory.NETWORK] == 5
+
+    def test_shell_override(self):
+        limits = _load_category_limits({"CATEGORY_LIMITS_SHELL": "7"})
+        assert limits[ToolCategory.SHELL] == 7
+        assert limits[ToolCategory.DESKTOP] == 1
+        assert limits[ToolCategory.FILE] == 5
+
+    def test_all_categories_override(self):
+        env = {
+            "CATEGORY_LIMITS_DESKTOP": "2",
+            "CATEGORY_LIMITS_FILE": "6",
+            "CATEGORY_LIMITS_QUERY": "11",
+            "CATEGORY_LIMITS_SHELL": "4",
+            "CATEGORY_LIMITS_NETWORK": "8",
+        }
+        limits = _load_category_limits(env)
+        assert limits == {
+            ToolCategory.DESKTOP: 2,
+            ToolCategory.FILE: 6,
+            ToolCategory.QUERY: 11,
+            ToolCategory.SHELL: 4,
+            ToolCategory.NETWORK: 8,
+        }
+
+    def test_empty_value_falls_back_to_default(self):
+        limits = _load_category_limits({"CATEGORY_LIMITS_SHELL": "   "})
+        assert limits[ToolCategory.SHELL] == 10
+
+    @pytest.mark.parametrize("raw", ["0", "-1", "abc", "1.5"])
+    def test_invalid_value_raises(self, raw):
+        with pytest.raises(ValueError, match=r"CATEGORY_LIMITS_SHELL must be a positive integer"):
+            _load_category_limits({"CATEGORY_LIMITS_SHELL": raw})
+
+
+class TestMcpToolTimeoutEnv:
+    def test_default(self):
+        assert _load_mcp_tool_timeout_ms({}) == 59000
+        assert _load_mcp_tool_timeout_ms({"WINREMOTE_MCP_TOOL_TIMEOUT_MS": "  "}) == 59000
+
+    def test_override(self):
+        assert _load_mcp_tool_timeout_ms({"WINREMOTE_MCP_TOOL_TIMEOUT_MS": "3000"}) == 3000
+        assert _load_mcp_tool_timeout_ms({"WINREMOTE_MCP_TOOL_TIMEOUT_MS": "0"}) == 0
+
+    @pytest.mark.parametrize("raw", ["abc", "-1", "1.5"])
+    def test_invalid(self, raw):
+        with pytest.raises(ValueError, match="WINREMOTE_MCP_TOOL_TIMEOUT_MS must be a non-negative integer"):
+            _load_mcp_tool_timeout_ms({"WINREMOTE_MCP_TOOL_TIMEOUT_MS": raw})
+
+
+class TestManagedTaskPrimitives:
+    def test_create_managed_task_defaults(self):
+        tm = TaskManager()
+        task = tm.create_task("Shell", managed=True, command="echo hi", backend="ps", background=True)
+        assert task.managed is True
+        assert task.background is True
+        assert task.command == "echo hi"
+        assert task.backend == "ps"
+        info = tm.get_task(task.task_id)
+        assert info["status"] == "pending"
+        assert info["command"] == "echo hi"
+        assert info["stdout"] == ""
+
+    def test_finish_task_once(self):
+        tm = TaskManager()
+        task = tm.create_task("Shell", managed=True, command="x", backend="ps")
+        tm.finish_task(task, TaskStatus.COMPLETED, exit_code=0, stdout="ok", stderr="")
+        tm.finish_task(task, TaskStatus.FAILED, error="late")
+        assert task.status == TaskStatus.COMPLETED
+        assert task.stdout == "ok"
+        assert task._done_event.is_set()
+
+    def test_cancel_pending_managed_task(self):
+        import time
+
+        tm = TaskManager()
+        task = tm.create_task("Shell", managed=True, command="x", backend="ps")
+
+        def worker(t):
+            while not t.is_cancelled:
+                time.sleep(0.01)
+            tm.finish_task(t, TaskStatus.CANCELLED, error="cancelled before execution")
+
+        tm.start_worker(task, worker)
+        result = tm.cancel_task(f"[task:{task.task_id}]")
+        assert result["status"] == "cancelled"
+        assert result["managed"] is True
+        assert task.is_cancelled
+
+    def test_normalize_task_id(self):
+        from winremote.taskmanager import normalize_task_id
+
+        assert normalize_task_id("[task:abc123] hello") == "abc123"
+        assert normalize_task_id("task:abc123") == "abc123"
+        assert normalize_task_id("abc123") == "abc123"

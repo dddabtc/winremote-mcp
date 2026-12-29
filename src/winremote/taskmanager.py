@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
+import re
 import threading
 import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from fastmcp.exceptions import ToolError
 
@@ -23,6 +25,7 @@ class TaskStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
 
 
@@ -90,14 +93,72 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
     "NetConnections": ToolCategory.NETWORK,
 }
 
-# Max concurrent tasks per category
-CATEGORY_LIMITS: dict[ToolCategory, int] = {
+# Default max concurrent tasks per category
+_DEFAULT_CATEGORY_LIMITS: dict[ToolCategory, int] = {
     ToolCategory.DESKTOP: 1,  # Exclusive — only one at a time
     ToolCategory.FILE: 5,
     ToolCategory.QUERY: 10,
-    ToolCategory.SHELL: 3,
+    ToolCategory.SHELL: 10,
     ToolCategory.NETWORK: 5,
 }
+
+DEFAULT_MCP_TOOL_TIMEOUT_MS = 59000
+
+
+def _load_mcp_tool_timeout_ms(environ: Mapping[str, str] | None = None) -> int:
+    """Load the foreground Shell MCP tool budget in ms (0 disables the deadline)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("WINREMOTE_MCP_TOOL_TIMEOUT_MS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MCP_TOOL_TIMEOUT_MS
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"WINREMOTE_MCP_TOOL_TIMEOUT_MS must be a non-negative integer (milliseconds), got {raw!r}"
+        ) from None
+    if value < 0:
+        raise ValueError(f"WINREMOTE_MCP_TOOL_TIMEOUT_MS must be a non-negative integer (milliseconds), got {raw!r}")
+    return value
+
+
+def _load_category_limits(environ: Mapping[str, str] | None = None) -> dict[ToolCategory, int]:
+    """Load per-category limits from CATEGORY_LIMITS_<CATEGORY> environment variables.
+
+    Unset/empty variables fall back to the built-in defaults. Values must be
+    positive integers; invalid values raise ValueError at startup.
+    """
+    env = os.environ if environ is None else environ
+    limits: dict[ToolCategory, int] = {}
+    for category, default in _DEFAULT_CATEGORY_LIMITS.items():
+        key = f"CATEGORY_LIMITS_{category.name}"
+        raw = env.get(key)
+        if raw is None or not raw.strip():
+            limits[category] = default
+            continue
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            raise ValueError(f"{key} must be a positive integer, got {raw!r}") from None
+        if value < 1:
+            raise ValueError(f"{key} must be a positive integer, got {raw!r}")
+        limits[category] = value
+    return limits
+
+
+# Max concurrent tasks per category (defaults can be overridden via environment).
+CATEGORY_LIMITS: dict[ToolCategory, int] = _load_category_limits()
+# Foreground Shell MCP tool timeout budget (milliseconds; 0 = no deadline).
+MCP_TOOL_TIMEOUT_MS: int = _load_mcp_tool_timeout_ms()
+
+_TASK_ID_RE = re.compile(r"^(?:\[task:|task:)([^\s\]]+)\]?")
+
+
+def normalize_task_id(task_id: str | None) -> str:
+    """Accept a raw task id, ``task:<id>`` or ``[task:<id>] ...`` and return the raw id."""
+    text = (task_id or "").strip()
+    match = _TASK_ID_RE.match(text)
+    return match.group(1) if match else text
 
 
 @dataclass
@@ -114,6 +175,24 @@ class TaskInfo:
     result: Any = None
     error: str | None = None
     _cancel_event: threading.Event = field(default_factory=threading.Event)
+    # Managed task (Shell) fields
+    managed: bool = False
+    command: str | None = None
+    backend: str | None = None
+    background: bool = False
+    pid: int | None = None
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    enc_hint: str | None = None
+    raw_stdout: bytearray = field(default_factory=bytearray, repr=False)
+    raw_stderr: bytearray = field(default_factory=bytearray, repr=False)
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    process: Any = field(default=None, repr=False)
+    stop_callback: Callable[[], None] | None = field(default=None, repr=False)
+    _done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _slot_held: bool = field(default=False, repr=False)
 
     @property
     def duration(self) -> float | None:
@@ -136,7 +215,7 @@ class TaskInfo:
         return self._cancel_event.is_set()
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "task_id": self.task_id,
             "tool_name": self.tool_name,
             "category": self.category.value,
@@ -144,6 +223,19 @@ class TaskInfo:
             "duration": self.duration,
             "error": self.error,
         }
+        if self.managed:
+            data.update(
+                {
+                    "command": self.command,
+                    "backend": self.backend,
+                    "background": self.background,
+                    "pid": self.pid,
+                    "exit_code": self.exit_code,
+                    "stdout": self.stdout,
+                    "stderr": self.stderr,
+                }
+            )
+        return data
 
 
 class TaskManager:
@@ -168,13 +260,30 @@ class TaskManager:
             self._semaphores[category] = asyncio.Semaphore(limit)
         return self._semaphores[category]
 
-    def create_task(self, tool_name: str) -> TaskInfo:
+    @property
+    def mcp_tool_timeout_ms(self) -> int:
+        """Foreground Shell MCP tool timeout in milliseconds (0 = disabled)."""
+        return MCP_TOOL_TIMEOUT_MS
+
+    def create_task(
+        self,
+        tool_name: str,
+        *,
+        managed: bool = False,
+        command: str | None = None,
+        backend: str | None = None,
+        background: bool = False,
+    ) -> TaskInfo:
         """Register a new task."""
         category = TOOL_CATEGORIES.get(tool_name, ToolCategory.QUERY)
         task = TaskInfo(
             task_id=uuid.uuid4().hex[:12],
             tool_name=tool_name,
             category=category,
+            managed=managed,
+            command=command,
+            backend=backend,
+            background=background,
         )
         with self._lock:
             self._tasks[task.task_id] = task
@@ -183,13 +292,129 @@ class TaskManager:
 
     def cancel_task(self, task_id: str) -> dict:
         """Cancel a task by ID."""
+        task_id = normalize_task_id(task_id)
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
                 return {"error": f"Task {task_id} not found"}
-            if task.cancel():
-                return {"status": "cancelled", "task_id": task_id, "tool_name": task.tool_name}
-            return {"error": f"Task {task_id} is already {task.status.value}"}
+            if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                return {"error": f"Task {task_id} is already {task.status.value}"}
+            if not task.managed:
+                if task.cancel():
+                    return {"status": "cancelled", "task_id": task_id, "tool_name": task.tool_name}
+                return {"error": f"Task {task_id} is already {task.status.value}"}
+            was_running = task.status == TaskStatus.RUNNING
+            task._cancel_event.set()
+            stop_callback = task.stop_callback if was_running else None
+        if stop_callback is not None:
+            try:
+                stop_callback()
+            except Exception:
+                logger.exception("stop callback failed for task %s", task_id)
+        done = task._done_event.wait(timeout=5.0)
+        if done:
+            return {
+                "status": task.status.value,
+                "task_id": task_id,
+                "tool_name": task.tool_name,
+                "managed": True,
+                "was_running": was_running,
+            }
+        return {
+            "status": "cancelling",
+            "task_id": task_id,
+            "tool_name": task.tool_name,
+            "managed": True,
+            "was_running": was_running,
+        }
+
+    def get_task_model(self, task_id: str) -> TaskInfo | None:
+        """Get the TaskInfo object by ID (for managed tasks with live output)."""
+        task_id = normalize_task_id(task_id)
+        with self._lock:
+            return self._tasks.get(task_id)
+
+    def mark_running(self, task: TaskInfo) -> None:
+        """Mark a managed task as running."""
+        with self._lock:
+            task.status = TaskStatus.RUNNING
+            task.started_at = time.time()
+
+    def finish_task(
+        self,
+        task: TaskInfo,
+        status: TaskStatus,
+        *,
+        error: str | None = None,
+        exit_code: int | None = None,
+        stdout: str | None = None,
+        stderr: str | None = None,
+    ) -> None:
+        """Finalize a managed task exactly once."""
+        with self._lock:
+            if task._done_event.is_set():
+                return
+            task.status = status
+            if error is not None:
+                task.error = error
+            if exit_code is not None:
+                task.exit_code = exit_code
+            if stdout is not None:
+                task.stdout = stdout
+            if stderr is not None:
+                task.stderr = stderr
+            task.completed_at = time.time()
+            task._done_event.set()
+            self._cleanup_old()
+
+    def acquire_slot(self, task: TaskInfo, poll_interval: float = 0.1) -> bool:
+        """Wait for a category slot for a managed task; False if cancelled while waiting."""
+        sem = self._thread_semaphores.get(task.category)
+        if sem is None:
+            return True
+        while not task.is_cancelled:
+            if sem.acquire(timeout=poll_interval):
+                with self._lock:
+                    task._slot_held = True
+                return True
+        return False
+
+    def release_slot(self, task: TaskInfo) -> None:
+        """Release a managed task's category slot (idempotent)."""
+        sem = self._thread_semaphores.get(task.category)
+        if sem is None:
+            return
+        with self._lock:
+            if not task._slot_held:
+                return
+            task._slot_held = False
+        try:
+            sem.release()
+        except ValueError:
+            pass
+
+    def start_worker(self, task: TaskInfo, target: Callable[[TaskInfo], None]) -> threading.Thread:
+        """Run a managed task target in a daemon thread, finalizing on unexpected errors."""
+
+        def _runner() -> None:
+            try:
+                target(task)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.exception("Managed task %s failed unexpectedly", task.task_id)
+                if not task._done_event.is_set():
+                    self.finish_task(task, TaskStatus.FAILED, error=f"Shell error: {exc}")
+            finally:
+                self.release_slot(task)
+                if not task._done_event.is_set():
+                    self.finish_task(task, TaskStatus.FAILED, error="Shell error: task ended unexpectedly")
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"winremote-{task.tool_name}-{task.task_id}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
 
     def list_tasks(self, status: str | None = None) -> list[dict]:
         """List tasks, optionally filtered by status."""
@@ -203,6 +428,7 @@ class TaskManager:
 
     def get_task(self, task_id: str) -> dict | None:
         """Get task info by ID."""
+        task_id = normalize_task_id(task_id)
         with self._lock:
             task = self._tasks.get(task_id)
         return task.to_dict() if task else None
@@ -212,7 +438,13 @@ class TaskManager:
         completed = [
             t
             for t in self._tasks.values()
-            if t.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+            if t.status
+            in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.TIMED_OUT,
+                TaskStatus.CANCELLED,
+            )
         ]
         if len(completed) > self._max_history:
             completed.sort(key=lambda t: t.created_at)
