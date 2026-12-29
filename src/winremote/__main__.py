@@ -438,6 +438,36 @@ def MinimizeAll() -> str:
         raise ToolError(f"MinimizeAll error: {e}") from e
 
 
+def _rect_text(rect: dict | None) -> str:
+    if not rect:
+        return "rect: (unknown)"
+    cx = rect["x"] + rect["width"] // 2
+    cy = rect["y"] + rect["height"] // 2
+    return f"rect: x={rect['x']} y={rect['y']} w={rect['width']} h={rect['height']} (center {cx}, {cy})"
+
+
+def _format_window_state(state: dict | None) -> str:
+    """Format a desktop.window_state() dict as a compact multi-line block."""
+    if not state:
+        return "  window: (unknown)"
+    if state.get("error"):
+        return f"  window: [handle={state.get('handle', 0)}] error: {state['error']}"
+    flags = ["maximized" if state.get("maximized") else "minimized" if state.get("minimized") else "normal"]
+    if not state.get("visible", True):
+        flags.append("hidden")
+    if state.get("foreground"):
+        flags.append("foreground")
+    lines = [
+        f"  window: [{state.get('handle')}] '{state.get('title', '')}' "
+        f"(class {state.get('class', '')}, pid {state.get('pid', 0)})",
+        f"    state: {', '.join(flags)}; {_rect_text(state.get('rect'))}",
+    ]
+    normal = state.get("normal_rect")
+    if normal and (state.get("minimized") or state.get("maximized")):
+        lines.append(f"    normal {_rect_text(normal)}")
+    return "\n".join(lines)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="App",
@@ -453,31 +483,74 @@ def App(
     width: int = 0,
     height: int = 0,
 ) -> str:
-    """Launch, switch to, or resize an application.
+    """Launch, inspect, or control an application window.
+
+    Window actions ('switch', 'resize', 'maximize', 'minimize', 'close',
+    'state') accept either `handle` or `name` (fuzzy window title). Every action
+    reports the resulting window state: handle, title, class, pid, rect, and
+    minimized/maximized/visible/foreground flags.
 
     Args:
-        action: 'launch', 'switch', or 'resize'.
-        name: Application name or path (for launch/switch).
+        action: 'launch', 'switch', 'resize', 'maximize', 'minimize', 'close', or 'state'.
+        name: Application name/path (launch) or window title (window actions).
         args: Arguments (for launch).
-        handle: Window handle (for resize/switch).
-        width: New width (for resize).
-        height: New height (for resize).
+        handle: Window handle (overrides name for window actions).
+        width: New width in pixels (for resize).
+        height: New height in pixels (for resize).
     """
     try:
         if action == "launch":
-            return desktop.launch_app(name, args)
-        elif action == "switch":
+            res = desktop.launch_app(name, args)
+            if not isinstance(res, dict):
+                return str(res)
+            pid = res.get("pid") or 0
+            head = f"Launched '{name}'" + (f" (pid={pid})" if pid else "")
+            if res.get("state"):
+                return head + "\n" + _format_window_state(res["state"])
+            note = res.get("error") or "no window appeared"
+            return head + f"\n  window: (not found — {note})"
+
+        if action == "switch":
             err = _check_win32("App(switch)")
             if err:
                 raise ToolError(err)
-            return desktop.focus_window(title=name or None, handle=handle or None)
-        elif action == "resize":
-            err = _check_win32("App(resize)")
+            msg = desktop.focus_window(title=name or None, handle=handle or None)
+            hwnd = int(handle or 0) or (desktop.find_window(name) if name else 0)
+            if hwnd:
+                try:
+                    msg += "\n" + _format_window_state(desktop.window_state(hwnd))
+                except Exception:
+                    pass
+            return msg
+
+        if action in ("resize", "maximize", "minimize", "close", "state"):
+            err = _check_win32(f"App({action})")
             if err:
                 raise ToolError(err)
-            if not handle:
-                raise ToolError("resize requires a window handle")
-            return desktop.resize_window(handle, width, height)
+            hwnd = int(handle or 0) or (desktop.find_window(name) if name else 0)
+            if not hwnd:
+                hint = f" (no window matching '{name}')" if name else ""
+                raise ToolError(f"{action} requires a window handle or name{hint}")
+            if action == "resize":
+                if width <= 0 or height <= 0:
+                    raise ToolError("resize requires positive width and height")
+                state = desktop.resize_window(hwnd, width, height)
+                return f"Resized window [{hwnd}] to {width}x{height}\n" + _format_window_state(state)
+            if action == "maximize":
+                state = desktop.maximize_window(hwnd)
+                return f"Maximized window [{hwnd}]\n" + _format_window_state(state)
+            if action == "minimize":
+                state = desktop.minimize_window(hwnd)
+                return f"Minimized window [{hwnd}]\n" + _format_window_state(state)
+            if action == "state":
+                return f"Window [{hwnd}]\n" + _format_window_state(desktop.window_state(hwnd))
+            res = desktop.close_window(hwnd)
+            if res.get("closed"):
+                return f"Closed window [{hwnd}] '{res.get('title', '')}' (pid {res.get('pid', 0)})"
+            return (
+                f"Sent close to window [{hwnd}] '{res.get('title', '')}' — still open after 1s (may be prompting)\n"
+                + _format_window_state(res.get("state"))
+            )
         raise ToolError(f"Unknown action: {action}")
     except ToolError:
         raise

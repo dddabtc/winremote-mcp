@@ -105,13 +105,26 @@ Bring a window to the foreground by title match.
 Minimize all windows (equivalent to Win+D).
 
 ### App
-Launch, focus, or resize applications.
+Launch an application or inspect/control its window.
+
+Window actions (`switch`, `resize`, `maximize`, `minimize`, `close`, `state`)
+accept a `handle` or a `name` (fuzzy window title). Every action reports the
+resulting window state: handle, title, class, pid, rect, and minimized /
+maximized / visible / foreground flags.
 
 **Parameters:**
-- `action` (str): "launch", "focus", or "resize"
-- `target` (str): Application name or executable path
-- `width` (int, optional): Window width for resize
-- `height` (int, optional): Window height for resize
+- `action` (str): "launch", "switch", "resize", "maximize", "minimize", "close", or "state"
+- `name` (str): Application name/path (launch) or window title (window actions)
+- `args` (str, optional): Command-line arguments (launch only)
+- `handle` (int, optional): Window handle (overrides `name` for window actions)
+- `width` (int, optional): New width in pixels for resize (must be > 0)
+- `height` (int, optional): New height in pixels for resize (must be > 0)
+
+**Notes:**
+- `launch` waits up to 8 s for the new window and returns its pid and state.
+- `resize` returns the actual rect after `MoveWindow` (not just the requested size).
+- `close` sends `WM_CLOSE` and waits 1 s; if the window stays open (e.g. a save
+  prompt) it reports that together with the current state.
 
 ## File Operations
 

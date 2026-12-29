@@ -534,7 +534,7 @@ See [SECURITY.md](SECURITY.md) for the full security guide.
 | **Window Management** | |
 | FocusWindow | Bring window to front (fuzzy title match) |
 | MinimizeAll | Show desktop (Win+D) |
-| App | Launch/switch/resize applications |
+| App | Launch, switch, resize, maximize, minimize, close windows; reports handle/pid/rect/state |
 | **System** | |
 | Shell | Execute PowerShell commands (with optional cwd) |
 | GetClipboard | Read clipboard |

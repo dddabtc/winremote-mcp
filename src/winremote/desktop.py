@@ -6,6 +6,7 @@ import base64
 import ctypes
 import io
 import locale
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -202,6 +203,61 @@ def take_screenshot(quality: int = 75, max_width: int = 0, monitor: int = 0) -> 
 # ---------------------------------------------------------------------------
 
 
+def find_window(title: str) -> int:
+    """Return the best fuzzy-matched visible window handle for a title, or 0."""
+    if not HAS_WIN32 or not title:
+        return 0
+    from thefuzz import fuzz
+
+    best_score = 0
+    hwnd = 0
+    for w in enumerate_windows():
+        score = fuzz.partial_ratio(title.lower(), w.title.lower())
+        if score > best_score:
+            best_score = score
+            hwnd = w.handle
+    return hwnd if best_score >= 50 else 0
+
+
+def window_state(handle: int) -> dict:
+    """Describe a window: title, class, pid, rect and state flags."""
+    if not HAS_WIN32:
+        return {"handle": int(handle), "error": "pywin32 not installed — run `pip install pywin32`"}
+    try:
+        rect = win32gui.GetWindowRect(handle)
+        _, pid = win32process.GetWindowThreadProcessId(handle)
+        state = {
+            "handle": int(handle),
+            "title": win32gui.GetWindowText(handle),
+            "class": win32gui.GetClassName(handle),
+            "pid": int(pid or 0),
+            "rect": {
+                "x": int(rect[0]),
+                "y": int(rect[1]),
+                "width": int(rect[2] - rect[0]),
+                "height": int(rect[3] - rect[1]),
+            },
+            "minimized": bool(win32gui.IsIconic(handle)),
+            "maximized": bool(win32gui.IsZoomed(handle)),
+            "visible": bool(win32gui.IsWindowVisible(handle)),
+            "foreground": bool(win32gui.GetForegroundWindow() == handle),
+        }
+        if state["minimized"] or state["maximized"]:
+            try:
+                normal = win32gui.GetWindowPlacement(handle)[4]
+                state["normal_rect"] = {
+                    "x": int(normal[0]),
+                    "y": int(normal[1]),
+                    "width": int(normal[2] - normal[0]),
+                    "height": int(normal[3] - normal[1]),
+                }
+            except Exception:
+                pass
+        return state
+    except Exception as e:
+        return {"handle": int(handle), "error": str(e)}
+
+
 def focus_window(title: Optional[str] = None, handle: Optional[int] = None) -> str:
     """Bring a window to the foreground. Fuzzy-match title if provided."""
     if not HAS_WIN32:
@@ -245,32 +301,134 @@ def minimize_all() -> str:
         return f"Failed: {e}"
 
 
-def launch_app(name: str, args: str = "") -> str:
-    """Launch application via PowerShell Start-Process."""
+_LAUNCH_WINDOW_TIMEOUT = 8.0
+
+
+def launch_app(name: str, args: str = "", wait: float = _LAUNCH_WINDOW_TIMEOUT) -> dict:
+    """Launch an app via PowerShell Start-Process and wait for its window.
+
+    Returns a dict: name, pid, handle, state (window_state() or None), error.
+    """
     import subprocess
 
+    result: dict = {"name": name, "pid": 0, "handle": 0, "state": None, "error": None}
+    before = {w.handle for w in enumerate_windows()} if HAS_WIN32 else set()
     try:
         safe_name = name.replace("'", "''")
-        cmd = f"Start-Process '{safe_name}'"
+        cmd = f"$p = Start-Process '{safe_name}'"
         if args:
             safe_args = args.replace("'", "''")
             cmd += f" -ArgumentList '{safe_args}'"
-        subprocess.run(["powershell", "-NoProfile", "-Command", cmd], timeout=10, capture_output=True)
-        return f"Launched {name}"
+        cmd += " -PassThru; $p.Id"
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], timeout=15, capture_output=True)
+        stdout = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else str(proc.stdout or "")
+        stderr = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
+        if proc.returncode != 0:
+            result["error"] = stderr.strip() or f"Start-Process exit code {proc.returncode}"
+            return result
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        if lines:
+            try:
+                result["pid"] = int(lines[-1])
+            except ValueError:
+                pass
     except Exception as e:
-        return f"Failed to launch {name}: {e}"
-
-
-def resize_window(handle: int, width: int, height: int) -> str:
-    """Resize a window by handle."""
+        result["error"] = str(e)
+        return result
     if not HAS_WIN32:
-        return "Error: pywin32 not installed — run `pip install pywin32`"
+        result["error"] = "pywin32 not installed — cannot inspect windows"
+        return result
+    deadline = time.monotonic() + max(0.0, float(wait))
+    while True:
+        windows = enumerate_windows()
+        handle = 0
+        if result["pid"]:
+            for w in windows:
+                if w.pid == result["pid"]:
+                    handle = w.handle
+                    break
+        if not handle:
+            for w in windows:
+                if w.handle not in before:
+                    handle = w.handle
+                    break
+        if handle:
+            result["handle"] = handle
+            result["state"] = window_state(handle)
+            return result
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    result["error"] = f"no window appeared within {wait:g}s"
+    return result
+
+
+def resize_window(handle: int, width: int, height: int) -> dict:
+    """Resize a window by handle and return its new state."""
+    if not HAS_WIN32:
+        return {"handle": int(handle), "error": "pywin32 not installed — run `pip install pywin32`"}
+    rect = win32gui.GetWindowRect(handle)
+    win32gui.MoveWindow(handle, rect[0], rect[1], int(width), int(height), True)
+    time.sleep(0.1)
+    return window_state(handle)
+
+
+def maximize_window(handle: int) -> dict:
+    """Maximize a window by handle and return its new state."""
+    if not HAS_WIN32:
+        return {"handle": int(handle), "error": "pywin32 not installed — run `pip install pywin32`"}
+    win32gui.ShowWindow(handle, win32con.SW_MAXIMIZE)
+    time.sleep(0.2)
+    return window_state(handle)
+
+
+def minimize_window(handle: int) -> dict:
+    """Minimize a window by handle and return its new state."""
+    if not HAS_WIN32:
+        return {"handle": int(handle), "error": "pywin32 not installed — run `pip install pywin32`"}
+    win32gui.ShowWindow(handle, win32con.SW_MINIMIZE)
+    time.sleep(0.2)
+    return window_state(handle)
+
+
+def close_window(handle: int, wait: float = 1.0) -> dict:
+    """Send WM_CLOSE to a window and briefly wait for it to close."""
+    if not HAS_WIN32:
+        return {
+            "handle": int(handle),
+            "title": "",
+            "pid": 0,
+            "closed": False,
+            "state": {"handle": int(handle), "error": "pywin32 not installed — run `pip install pywin32`"},
+        }
+    before = window_state(handle)
+    if before.get("error"):
+        return {"handle": int(handle), "title": "", "pid": 0, "closed": False, "state": before}
     try:
-        rect = win32gui.GetWindowRect(handle)
-        win32gui.MoveWindow(handle, rect[0], rect[1], width, height, True)
-        return f"Resized {handle} to {width}x{height}"
+        win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
     except Exception as e:
-        return f"Failed: {e}"
+        before = dict(before)
+        before["error"] = str(e)
+        return {
+            "handle": int(handle),
+            "title": before.get("title", ""),
+            "pid": before.get("pid", 0),
+            "closed": False,
+            "state": before,
+        }
+    deadline = time.monotonic() + max(0.0, float(wait))
+    while time.monotonic() < deadline:
+        if not win32gui.IsWindow(handle):
+            break
+        time.sleep(0.1)
+    closed = not bool(win32gui.IsWindow(handle))
+    return {
+        "handle": int(handle),
+        "title": before.get("title", ""),
+        "pid": before.get("pid", 0),
+        "closed": closed,
+        "state": before if closed else window_state(handle),
+    }
 
 
 # ---------------------------------------------------------------------------
