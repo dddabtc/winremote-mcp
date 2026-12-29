@@ -94,8 +94,12 @@ and decodes output from UTF-8, the console code page, CP866, or CP1251.
   (`Set-Content` → CP1251, `Out-File`/`>` → UTF-16LE, `Get-Content` reads UTF-8
   without BOM as CP1251, `.ps1` without BOM is parsed as CP1251). Pass
   `utf8_defaults=true` to `Shell` to make `Out-File`, `Set-Content`,
-  `Add-Content` and `Get-Content` default to UTF-8 in that call. PS5.1 then
-  writes UTF-8 with BOM; PowerShell 7 writes UTF-8 without BOM by default.
+  `Add-Content` and `Get-Content` default to UTF-8 in that call and switch the
+  console output to UTF-8 (`chcp 65001` + `[Console]::OutputEncoding=UTF8`), so
+  CJK/emoji/typographic output (`中文 测试`, `✅`, `—`, `∑ ≈ ± → ✓`) survives on
+  legacy-CP consoles (the shared console stays UTF-8 for subsequent calls until
+  changed back). PS5.1 then writes UTF-8 with BOM; PowerShell 7 writes UTF-8
+  without BOM by default.
   `$PSDefaultParameterValues` requires PowerShell 3.0+: `utf8_defaults=true`
   raises a tool error on PowerShell 2.0 (e.g. w7) — use explicit `-Encoding`
   or BOM files there. `cmd` has no such switch; keep its native CP866 output

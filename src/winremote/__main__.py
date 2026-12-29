@@ -500,6 +500,11 @@ def App(
 _SHELL_BACKENDS = ("ps", "ps7", "cmd")
 _PS_SHELL_FLAGS = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
 _PS_UTF8_DEFAULTS_PRELUDE = (
+    # Switch console output to UTF-8 as well: the cmdlet defaults below only
+    # control file encodings, while console output would otherwise keep the
+    # legacy code page (e.g. CP866) and drop CJK/emoji/typographic characters.
+    "chcp 65001 > $null; "
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
     "$PSDefaultParameterValues['Out-File:Encoding']='utf8'; "
     "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'; "
     "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'; "

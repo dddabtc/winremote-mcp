@@ -419,6 +419,8 @@ class TestShell:
         _call_tool("Shell", command="Write-Output 1", utf8_defaults=True)
         argv = mock_spawn.call_args.args[0]
         encoded = base64.b64decode(argv[7]).decode("utf-16-le")
+        assert "chcp 65001 > $null" in encoded
+        assert "[Console]::OutputEncoding=[Text.Encoding]::UTF8" in encoded
         for key in (
             "Out-File:Encoding",
             "Set-Content:Encoding",
@@ -438,7 +440,10 @@ class TestShell:
         _call_tool("Shell", command="Get-Content x.txt", backend="ps7", utf8_defaults=True)
         argv = mock_spawn.call_args.args[0]
         assert argv[0] == "pwsh"
-        assert "Get-Content:Encoding" in base64.b64decode(argv[7]).decode("utf-16-le")
+        encoded = base64.b64decode(argv[7]).decode("utf-16-le")
+        assert "chcp 65001 > $null" in encoded
+        assert "[Console]::OutputEncoding=[Text.Encoding]::UTF8" in encoded
+        assert "Get-Content:Encoding" in encoded
 
     def test_shell_utf8_defaults_ps2_error(self, monkeypatch):
         from winremote import __main__

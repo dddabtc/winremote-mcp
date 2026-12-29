@@ -173,7 +173,7 @@ Execute a command using the selected Windows shell backend.
 - `working_directory` (str, optional): Directory to run in; defaults to `%TEMP%` (`%LOCALAPPDATA%\Temp`)
 - `backend` (str, optional): `ps` (Windows PowerShell 5.1, default), `ps7` (PowerShell 7 / `pwsh`), or `cmd` (`cmd.exe`)
 - `cwd` (str, optional): Legacy alias for `working_directory` (used only when `working_directory` is empty)
-- `utf8_defaults` (bool, optional): When `true`, PowerShell file cmdlets and redirections default to UTF-8 (`Out-File`, `Set-Content`, `Add-Content`, `Get-Content`). Default `false` keeps native PowerShell defaults. Requires PowerShell 3.0+ (`ps`/`ps7`); PowerShell 2.0 and `cmd` raise a clear error.
+- `utf8_defaults` (bool, optional): When `true`, PowerShell file cmdlets and redirections default to UTF-8 (`Out-File`, `Set-Content`, `Add-Content`, `Get-Content`) and the **console output code page is switched to UTF-8** (`chcp 65001` + `[Console]::OutputEncoding=[Text.Encoding]::UTF8`), so CJK, emoji and typographic characters (`中文 测试`, `✅`, `—`, `∑ ≈ ± → ✓`) survive on legacy-CP consoles. Default `false` keeps native PowerShell defaults. Requires PowerShell 3.0+ (`ps`/`ps7`); PowerShell 2.0 and `cmd` raise a clear error. Note: the console code page is shared and persists for subsequent Shell calls until changed back.
 - `background` (bool, optional): When `true`, start the command in the background and return immediately with its task ID. Use `GetTaskStatus(task_id)` for status/stdout/stderr and `CancelTask(task_id)` to stop the process tree. Default `false`.
 
 **Notes:**
