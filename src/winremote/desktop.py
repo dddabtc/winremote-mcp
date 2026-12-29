@@ -226,6 +226,10 @@ def window_state(handle: int) -> dict:
     try:
         rect = win32gui.GetWindowRect(handle)
         _, pid = win32process.GetWindowThreadProcessId(handle)
+        try:
+            placement = win32gui.GetWindowPlacement(handle)
+        except Exception:
+            placement = None
         state = {
             "handle": int(handle),
             "title": win32gui.GetWindowText(handle),
@@ -238,13 +242,13 @@ def window_state(handle: int) -> dict:
                 "height": int(rect[3] - rect[1]),
             },
             "minimized": bool(win32gui.IsIconic(handle)),
-            "maximized": bool(win32gui.IsZoomed(handle)),
+            "maximized": bool(placement and int(placement[1]) == win32con.SW_SHOWMAXIMIZED),
             "visible": bool(win32gui.IsWindowVisible(handle)),
             "foreground": bool(win32gui.GetForegroundWindow() == handle),
         }
-        if state["minimized"] or state["maximized"]:
+        if placement and (state["minimized"] or state["maximized"]):
             try:
-                normal = win32gui.GetWindowPlacement(handle)[4]
+                normal = placement[4]
                 state["normal_rect"] = {
                     "x": int(normal[0]),
                     "y": int(normal[1]),

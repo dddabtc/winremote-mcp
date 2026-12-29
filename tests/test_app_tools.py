@@ -253,8 +253,10 @@ class _FakeGui:
         return self.foreground
 
     def GetWindowPlacement(self, hwnd):
-        normal = self._w(hwnd).get("normal", (10, 20, 810, 620))
-        return (0, 1, (-1, -1), (-1, -1), normal)
+        w = self._w(hwnd)
+        normal = w.get("normal", (10, 20, 810, 620))
+        show_cmd = 3 if w.get("zoomed") else 2 if w.get("iconic") else 1
+        return (0, show_cmd, (-1, -1), (-1, -1), normal)
 
     def MoveWindow(self, hwnd, left, top, width, height, repaint):
         self.moved.append((hwnd, left, top, width, height, repaint))
@@ -277,7 +279,7 @@ def _install_world(monkeypatch, windows, foreground=0):
     gui = _FakeGui(windows)
     gui.foreground = foreground
     proc = SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, windows[h]["pid"]))
-    con = SimpleNamespace(SW_MAXIMIZE=3, SW_MINIMIZE=6, WM_CLOSE=0x10, SW_RESTORE=9)
+    con = SimpleNamespace(SW_MAXIMIZE=3, SW_MINIMIZE=6, SW_SHOWMAXIMIZED=3, WM_CLOSE=0x10, SW_RESTORE=9)
     monkeypatch.setattr(desktop, "win32gui", gui)
     monkeypatch.setattr(desktop, "win32process", proc)
     monkeypatch.setattr(desktop, "win32con", con)
