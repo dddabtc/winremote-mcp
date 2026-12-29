@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import inspect
 import os
 import platform
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -913,6 +915,61 @@ def Scrape(url: str) -> str:
 
 # ============================== FILE OPERATIONS ============================
 
+_FILE_SORT_FIELDS = ("name", "mtime", "size")
+
+
+def _file_base_dir() -> Path:
+    """Base directory for relative file-tool paths (same default as Shell: %TEMP%)."""
+    for key in ("TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value:
+            return Path(value)
+    return Path(tempfile.gettempdir())
+
+
+def _resolve_file_path(path: str) -> Path:
+    """Expand ~/%VARS% and resolve relative paths against %TEMP% (not server cwd)."""
+    raw = "" if path is None else str(path)
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = _file_base_dir() / candidate
+    return Path(os.path.abspath(str(candidate)))
+
+
+def _file_path_hint(path: str, resolved: Path, *, directory: bool = False) -> str:
+    """Actionable path hint for file-tool errors."""
+    base = _file_base_dir()
+    example = r"C:\Users\mark\Downloads" if directory else r"C:\Users\mark\Downloads\file.txt"
+    raw = "" if path is None else str(path)
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    if not Path(expanded).is_absolute():
+        return (
+            f"'{path}' resolved to '{resolved}'; relative paths resolve against %TEMP% ('{base}'), "
+            f"not the server cwd — use an absolute Windows path (e.g. {example}) or ~."
+        )
+    return (
+        f"'{path}' resolved to '{resolved}'; check that this absolute path exists "
+        f"(use ~ for the user profile, e.g. {example})."
+    )
+
+
+def _match_file_pattern(pattern: str, name: str, rel: Path) -> bool:
+    """Case-insensitive glob (against name/relative path) or plain substring match."""
+    pat = pattern.strip()
+    if not pat:
+        return True
+    low = pat.lower()
+    name_l = name.lower()
+    rel_l = rel.as_posix().lower()
+    if any(ch in low for ch in "*?["):
+        if fnmatch.fnmatch(name_l, low):
+            return True
+        return ("/" in low or "\\" in low) and fnmatch.fnmatch(rel_l, low.replace("\\", "/"))
+    if low in name_l:
+        return True
+    return ("/" in low or "\\" in low) and low.replace("\\", "/") in rel_l
+
 
 @mcp.tool(
     annotations=ToolAnnotations(
@@ -921,29 +978,74 @@ def Scrape(url: str) -> str:
         openWorldHint=False,
     )
 )
-def FileRead(path: str, encoding: str = "utf-8") -> str:
+def FileRead(path: str, encoding: str = "utf-8", offset: int = 0, limit: int = 0) -> str:
     """Read file content. Returns base64 for binary files.
 
     Args:
-        path: File path.
+        path: File path. Relative paths resolve against %TEMP% (same default as Shell);
+            absolute paths are recommended. Supports ~ and %ENV% expansion.
         encoding: Text encoding (default utf-8). Use 'binary' for base64 output.
+        offset: Text mode: number of lines to skip (0 = start). Binary mode: byte offset.
+        limit: Text mode: max lines to return (0 = all). Binary mode: max bytes (0 = all).
     """
+    p: Path | None = None
     try:
-        p = Path(path)
+        p = _resolve_file_path(path)
         if not p.exists():
-            raise ToolError(f"File not found: {path}")
+            raise ToolError(f"File not found: {path} — {_file_path_hint(path, p)}")
+        if p.is_dir():
+            raise ToolError(
+                f"FileRead error: '{path}' is a directory — {_file_path_hint(path, p)}; "
+                "pass a file path or use FileList."
+            )
+        offset = max(0, int(offset))
+        limit = max(0, int(limit))
         if encoding == "binary":
             data = p.read_bytes()
+            if offset or limit:
+                end = offset + limit if limit else None
+                data = data[offset:end]
             return base64.b64encode(data).decode()
-        else:
-            text = p.read_text(encoding=encoding, errors="replace")
+        text = p.read_text(encoding=encoding, errors="replace")
+        if not offset and not limit:
             if len(text) > 100000:
                 text = text[:100000] + "\n\n[... truncated at 100KB]"
             return text
+        lines = text.splitlines(keepends=True)
+        total = len(lines)
+        if total == 0:
+            return "[empty file]"
+        if offset >= total:
+            return f"[offset {offset} is past end of file ({total} lines)]"
+        end = total if not limit else min(total, offset + limit)
+        selected = "".join(lines[offset:end])
+        if len(selected) > 100000:
+            selected = selected[:100000] + "\n\n[... truncated at 100KB]"
+        result = f"[lines {offset + 1}-{end} of {total}]\n{selected}"
+        if end < total:
+            if not result.endswith(("\n", "\r")):
+                result += "\n"
+            result += f"[... {total - end} more lines; next offset={end}]"
+        return result
     except ToolError:
         raise
     except Exception as e:
-        raise ToolError(f"FileRead error: {e}") from e
+        where = f" — path '{path}' resolved to '{p}'" if p is not None else f" — path '{path}'"
+        raise ToolError(f"FileRead error: {e}{where}") from e
+
+
+def _resolve_newline(value: str | None) -> str | None:
+    """Map a newline mode to its terminator (None = keep content as-is)."""
+    key = "" if value is None else str(value)
+    if key == "":
+        return None
+    if key in ("\n", "lf", "unix"):
+        return "\n"
+    if key in ("\r\n", "crlf", "windows"):
+        return "\r\n"
+    if key in ("native", "os"):
+        return os.linesep
+    raise ToolError(f"invalid newline mode {value!r}; use '', 'lf', 'crlf', or 'native'")
 
 
 @mcp.tool(
@@ -953,24 +1055,45 @@ def FileRead(path: str, encoding: str = "utf-8") -> str:
         openWorldHint=False,
     )
 )
-def FileWrite(path: str, content: str, encoding: str = "utf-8", append: bool | str = False) -> str:
+def FileWrite(
+    path: str,
+    content: str,
+    encoding: str = "utf-8",
+    append: bool | str = False,
+    newline: str = "",
+) -> str:
     """Write content to a file.
 
     Args:
-        path: File path.
+        path: File path. Relative paths resolve against %TEMP% (same default as Shell);
+            absolute paths are recommended. Supports ~ and %ENV% expansion.
         content: Content to write.
         encoding: Text encoding (default utf-8).
         append: Append instead of overwrite.
+        newline: Line endings: "" = content as-is (default), "lf" = \\n,
+            "crlf" = \\r\\n, "native" = os.linesep.
     """
+    p: Path | None = None
     try:
-        p = Path(path)
+        p = _resolve_file_path(path)
+        if p.exists() and p.is_dir():
+            raise ToolError(f"FileWrite error: '{path}' is a directory — {_file_path_hint(path, p)}; pass a file path.")
         p.parent.mkdir(parents=True, exist_ok=True)
         mode = "a" if _tobool(append) else "w"
-        with open(p, mode, encoding=encoding) as f:
-            f.write(content)
-        return f"Written {len(content)} chars to {path}"
+        text = content
+        target = _resolve_newline(newline)
+        if target is not None:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            if target != "\n":
+                text = text.replace("\n", target)
+        with open(p, mode, encoding=encoding, newline="") as f:
+            f.write(text)
+        return f"Written {len(content)} chars to {p}"
+    except ToolError:
+        raise
     except Exception as e:
-        raise ToolError(f"FileWrite error: {e}") from e
+        where = f" — path '{path}' resolved to '{p}'" if p is not None else f" — path '{path}'"
+        raise ToolError(f"FileWrite error: {e}{where}") from e
 
 
 @mcp.tool(
@@ -980,47 +1103,161 @@ def FileWrite(path: str, content: str, encoding: str = "utf-8", append: bool | s
         openWorldHint=False,
     )
 )
-def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
+def FileList(
+    path: str = ".",
+    show_hidden: bool | str = False,
+    recursive: bool | str = False,
+    full_paths: bool | str = True,
+    limit: int = 100,
+    offset: int = 0,
+    sort_by: str = "name",
+    newest_first: bool | str = False,
+    pattern: str = "",
+) -> str:
     """List directory contents with size and modification date.
 
     Args:
-        path: Directory path.
-        show_hidden: Include hidden files/folders.
+        path: Directory path. Relative paths resolve against %TEMP% (same default as
+            Shell); absolute paths are recommended. Supports ~ and %ENV% expansion.
+        show_hidden: Include hidden files/folders (dot-prefixed), default false.
+        recursive: Recurse into subdirectories (default false).
+        full_paths: Show full paths instead of names (default true).
+        limit: Max entries to show (default 100; 0 = all).
+        offset: Entries to skip after filtering/sorting (default 0).
+        sort_by: Sort field: "name" (default), "mtime", or "size".
+        newest_first: Reverse the sort order (mtime -> newest first, size -> largest
+            first, name -> reverse alphabetical), default false.
+        pattern: Optional case-insensitive filter: glob (*, ?, [...]) against the entry
+            name (and relative path when it contains / or \\), or plain substring.
     """
+    from tabulate import tabulate
+
+    p: Path | None = None
     try:
-        from tabulate import tabulate
-
-        p = Path(path)
+        p = _resolve_file_path(path)
         if not p.is_dir():
-            return f"Not a directory: {path}"
+            if not p.exists():
+                raise ToolError(
+                    f"Not a directory: {path} — {_file_path_hint(path, p, directory=True)} — path does not exist."
+                )
+            raise ToolError(
+                f"Not a directory: {path} — {_file_path_hint(path, p, directory=True)} — it is a file, not a directory."
+            )
 
-        rows = []
-        for item in sorted(p.iterdir()):
-            name = item.name
-            if not _tobool(show_hidden) and name.startswith("."):
+        show_hidden_flag = _tobool(show_hidden)
+        recursive_flag = _tobool(recursive)
+        full_paths_flag = _tobool(full_paths)
+        newest_first_flag = _tobool(newest_first)
+        sort_key = str(sort_by).strip().lower()
+        if sort_key not in _FILE_SORT_FIELDS:
+            raise ToolError(f"FileList error: invalid sort_by {sort_by!r}; use one of: {', '.join(_FILE_SORT_FIELDS)}")
+        try:
+            limit_n = max(0, int(limit))
+            offset_n = max(0, int(offset))
+        except (TypeError, ValueError):
+            raise ToolError(
+                f"FileList error: limit/offset must be non-negative integers (got limit={limit!r}, offset={offset!r})"
+            ) from None
+        pattern_text = "" if pattern is None else str(pattern).strip()
+
+        raw_items = p.rglob("*") if recursive_flag else p.iterdir()
+        entries: list[dict] = []
+        for item in raw_items:
+            try:
+                rel = item.relative_to(p)
+            except ValueError:
+                rel = Path(item.name)
+            if not show_hidden_flag and any(part.startswith(".") for part in rel.parts):
+                continue
+            if pattern_text and not _match_file_pattern(pattern_text, item.name, rel):
                 continue
             try:
-                stat = item.stat()
-                size = stat.st_size
-                mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-                kind = "DIR" if item.is_dir() else "FILE"
-                if item.is_dir():
-                    size_str = "<DIR>"
-                elif size < 1024:
-                    size_str = f"{size}B"
-                elif size < 1048576:
-                    size_str = f"{size // 1024}KB"
-                else:
-                    size_str = f"{size // 1048576}MB"
-                rows.append([kind, name, size_str, mtime])
+                st = item.stat()
+                size = st.st_size
+                mtime = st.st_mtime
             except Exception:
-                rows.append(["?", name, "?", "?"])
+                size = None
+                mtime = None
+            try:
+                is_dir = item.is_dir()
+            except Exception:
+                is_dir = False
+            entries.append(
+                {"item": item, "rel": rel, "name": item.name, "is_dir": is_dir, "size": size, "mtime": mtime}
+            )
 
-        if not rows:
+        if sort_key == "mtime":
+            entries.sort(
+                key=lambda e: (
+                    e["mtime"] if e["mtime"] is not None else float("-inf"),
+                    e["name"].lower(),
+                    e["rel"].as_posix().lower(),
+                )
+            )
+        elif sort_key == "size":
+            entries.sort(
+                key=lambda e: (
+                    e["size"] if e["size"] is not None else -1,
+                    e["name"].lower(),
+                    e["rel"].as_posix().lower(),
+                )
+            )
+        else:
+            entries.sort(key=lambda e: (e["name"].lower(), e["rel"].as_posix().lower()))
+        if newest_first_flag:
+            entries.reverse()
+
+        total = len(entries)
+        scope = "recursive" if recursive_flag else "top-level"
+        if total == 0:
+            if pattern_text:
+                return (
+                    f"No entries matching pattern {pattern_text!r} in {p} "
+                    f"({scope}; pattern is case-insensitive glob or substring)."
+                )
             return "Directory is empty."
-        return tabulate(rows, headers=["Type", "Name", "Size", "Modified"], tablefmt="simple")
+
+        start = offset_n
+        if start >= total:
+            return (
+                f"[dir: {p}; entries: {total}; offset {offset_n} is past end — "
+                f"use offset 0..{total - 1}; sort={sort_key}{' desc' if newest_first_flag else ' asc'}; "
+                f"scope={scope}]"
+            )
+        end = total if limit_n == 0 else min(total, start + limit_n)
+        rows = []
+        for e in entries[start:end]:
+            name = str(e["item"]) if full_paths_flag else str(e["rel"])
+            if e["size"] is None:
+                size_str = "?"
+            elif e["is_dir"]:
+                size_str = "<DIR>"
+            elif e["size"] < 1024:
+                size_str = f"{e['size']}B"
+            elif e["size"] < 1048576:
+                size_str = f"{e['size'] // 1024}KB"
+            else:
+                size_str = f"{e['size'] // 1048576}MB"
+            mtime_str = datetime.fromtimestamp(e["mtime"]).strftime("%Y-%m-%d %H:%M") if e["mtime"] is not None else "?"
+            rows.append(["DIR" if e["is_dir"] else "FILE", name, size_str, mtime_str])
+
+        header = "Path" if full_paths_flag else "Name"
+        meta = (
+            f"[dir: {p}; entries: {total}; showing {start + 1}-{end} of {total}; "
+            f"sort={sort_key}{' desc' if newest_first_flag else ' asc'}; scope={scope}"
+        )
+        if pattern_text:
+            meta += f"; pattern={pattern_text!r}"
+        meta += "]"
+        out = meta + "\n" + tabulate(rows, headers=["Type", header, "Size", "Modified"], tablefmt="simple")
+        if end < total:
+            out += f"\n[... {total - end} more; next offset={end}]"
+        return out
+    except ToolError:
+        raise
     except Exception as e:
-        raise ToolError(f"FileList error: {e}") from e
+        where = f" — path '{path}' resolved to '{p}'" if p is not None else f" — path '{path}'"
+        raise ToolError(f"FileList error: {e}{where}") from e
 
 
 @mcp.tool(
@@ -1030,40 +1267,51 @@ def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
         openWorldHint=False,
     )
 )
-def FileSearch(pattern: str, path: str = ".", recursive: bool | str = True, limit: int = 50) -> str:
+def FileSearch(pattern: str, path: str = ".", recursive: bool | str = False, limit: int = 50) -> str:
     """Search files by name pattern.
 
     Args:
         pattern: Glob pattern (e.g. '*.py', 'report*').
-        path: Root directory to search.
-        recursive: Search subdirectories.
-        limit: Max results.
+        path: Root directory to search. Relative paths resolve against %TEMP%
+            (same default as Shell); absolute paths are recommended.
+        recursive: Search subdirectories (default false; opt-in).
+        limit: Max results to show (default 50; 0 = all).
     """
+    p: Path | None = None
     try:
-        p = Path(path)
-        if _tobool(recursive):
-            matches = list(p.rglob(pattern))
-        else:
-            matches = list(p.glob(pattern))
+        p = _resolve_file_path(path)
+        if not p.is_dir():
+            if not p.exists():
+                raise ToolError(
+                    f"Not a directory: {path} — {_file_path_hint(path, p, directory=True)} — path does not exist."
+                )
+            raise ToolError(
+                f"Not a directory: {path} — {_file_path_hint(path, p, directory=True)} — it is a file, not a directory."
+            )
+        recursive_flag = _tobool(recursive)
+        limit_n = max(0, int(limit))
+        matches = sorted(p.rglob(pattern) if recursive_flag else p.glob(pattern))
+        scope = "recursive" if recursive_flag else "non-recursive"
 
         if not matches:
-            return f"No files matching '{pattern}' in {path}"
+            hint = "" if recursive_flag else "; pass recursive=true to search subdirectories"
+            return f"No files matching '{pattern}' in {p} ({scope}{hint})"
 
         lines = []
-        for m in matches[:limit]:
+        for m in matches[:limit_n]:
             try:
                 size = m.stat().st_size
                 lines.append(f"  {m} ({size} bytes)")
             except Exception:
                 lines.append(f"  {m}")
 
-        result = f"Found {len(matches)} files"
-        if len(matches) > limit:
-            result += f" (showing first {limit})"
-        result += ":\n" + "\n".join(lines)
-        return result
+        suffix = f"; showing first {limit_n}" if len(matches) > limit_n else ""
+        return f"Found {len(matches)} files ({scope}{suffix}):\n" + "\n".join(lines)
+    except ToolError:
+        raise
     except Exception as e:
-        raise ToolError(f"FileSearch error: {e}") from e
+        where = f" — path '{path}' resolved to '{p}'" if p is not None else f" — path '{path}'"
+        raise ToolError(f"FileSearch error: {e}{where}") from e
 
 
 # ========================== FILE TRANSFER (BINARY) =========================
@@ -1082,17 +1330,23 @@ def FileDownload(path: str) -> str:
     Args:
         path: File path to download.
     """
+    p: Path | None = None
     try:
-        p = Path(path)
+        p = _resolve_file_path(path)
         if not p.exists():
-            raise ToolError(f"File not found: {path}")
+            raise ToolError(f"File not found: {path} — {_file_path_hint(path, p)}")
+        if p.is_dir():
+            raise ToolError(
+                f"FileDownload error: '{path}' is a directory — {_file_path_hint(path, p)}; pass a file path."
+            )
         data = p.read_bytes()
         b64 = base64.b64encode(data).decode()
         return f"base64:{len(data)}bytes:{b64}"
     except ToolError:
         raise
     except Exception as e:
-        raise ToolError(f"FileDownload error: {e}") from e
+        where = f" — path '{path}' resolved to '{p}'" if p is not None else f" — path '{path}'"
+        raise ToolError(f"FileDownload error: {e}{where}") from e
 
 
 @mcp.tool(
@@ -1113,15 +1367,19 @@ def FileUpload(path: str, data_base64: str) -> str:
         max_b64_size = 100 * 1024 * 1024  # ~75MB decoded
         if len(data_base64) > max_b64_size:
             raise ToolError("FileUpload error: data exceeds maximum size (100MB base64)")
-        p = Path(path)
+        p = _resolve_file_path(path)
+        if p.exists() and p.is_dir():
+            raise ToolError(
+                f"FileUpload error: '{path}' is a directory — {_file_path_hint(path, p)}; pass a file path."
+            )
         p.parent.mkdir(parents=True, exist_ok=True)
         data = base64.b64decode(data_base64, validate=True)
         p.write_bytes(data)
-        return f"Written {len(data)} bytes to {path}"
+        return f"Written {len(data)} bytes to {p}"
     except ToolError:
         raise
     except Exception as e:
-        raise ToolError(f"FileUpload error: {e}") from e
+        raise ToolError(f"FileUpload error: {e} — path '{path}'") from e
 
 
 # ============================== REGISTRY ===================================
