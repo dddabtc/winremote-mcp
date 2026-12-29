@@ -510,6 +510,10 @@ _PS_UTF8_DEFAULTS_PRELUDE = (
     "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'; "
     "$PSDefaultParameterValues['Get-Content:Encoding']='utf8'; "
 )
+# PowerShell's own exit code is 0/1 for native failures; propagate the real
+# exit code left in $LASTEXITCODE by the command (e.g. `cmd /c "exit 5"` -> 5).
+# Commands that end with `exit N` or throw/terminate keep their own behaviour.
+_PS_EXIT_CODE_POSTLUDE = "\nif ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
 _PS_MAJOR_CACHE: dict[str, int] = {}
 _CLIXML_STREAM_RE = re.compile(r'<S S="([^"]+)">(.*?)</S>', re.DOTALL)
 _CLIXML_ESCAPE_RE = re.compile(r"_x([0-9a-fA-F]{4})_")
@@ -700,13 +704,13 @@ def _default_shell_working_directory() -> str:
     return os.path.abspath(tempfile.gettempdir())
 
 
-def _resolve_shell_working_directory(working_directory: str, cwd: str) -> str:
-    """Resolve working_directory (preferred) / legacy cwd alias / default %TEMP%."""
-    raw = (working_directory or cwd or "").strip()
+def _resolve_shell_working_directory(cwd: str = "") -> str:
+    """Resolve Shell cwd, defaulting to the server user's temp folder."""
+    raw = (cwd or "").strip()
     if raw:
         path = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
         if not os.path.isdir(path):
-            raise ToolError(f"Shell error: working_directory not found or not a directory: {raw}")
+            raise ToolError(f"Shell error: cwd not found or not a directory: {raw}")
         return path
     return _default_shell_working_directory()
 
@@ -781,7 +785,7 @@ def _build_shell_invocation(
             cmdline = f'"{executable}" /d /c pushd "{workdir}" & {command}'
             return cmdline, _default_shell_working_directory()
         return f'"{executable}" /d /c {command}', workdir
-    ps_command = (_PS_UTF8_DEFAULTS_PRELUDE + command) if utf8_defaults else command
+    ps_command = (_PS_UTF8_DEFAULTS_PRELUDE if utf8_defaults else "") + command + _PS_EXIT_CODE_POSTLUDE
     return [executable, *_PS_SHELL_FLAGS, "-EncodedCommand", _encode_ps_command(ps_command)], workdir
 
 
@@ -1028,9 +1032,8 @@ def _run_shell_task(task, spec: _ShellSpec) -> None:
 def Shell(
     command: str,
     timeout: int | None = None,
-    working_directory: str = "",
-    backend: str = "ps",
     cwd: str = "",
+    backend: str = "ps",
     utf8_defaults: bool = False,
     background: bool = False,
 ) -> str:
@@ -1040,11 +1043,10 @@ def Shell(
         command: Command to execute (PowerShell syntax for ps/ps7, cmd.exe syntax for cmd).
         timeout: Command execution timeout in seconds. Default: 30 for foreground calls, 90 for
             background calls. Use 0 for no command timeout. Queue/slot wait is not counted.
-        working_directory: Directory to run in. Defaults to the server user's temp folder
+        cwd: Working directory to run in. Defaults to the server user's temp folder
             (%TEMP%, usually %LOCALAPPDATA%\\Temp).
         backend: Shell backend: "ps" (Windows PowerShell 5.1, default), "ps7" (PowerShell 7 / pwsh),
             or "cmd" (cmd.exe).
-        cwd: Legacy alias for working_directory (used only when working_directory is empty).
         utf8_defaults: When True, make PowerShell file cmdlets and redirections default to UTF-8
             (Out-File, Set-Content, Add-Content, Get-Content). Requires PowerShell 3.0+ (PS5.1/PS7);
             PS2.0 and cmd raise an error. Default False keeps native PowerShell defaults.
@@ -1058,6 +1060,10 @@ def Shell(
           under -NonInteractive.
         - ps7 is located via explicit install paths (not PATH) and requires PowerShell 7 to be installed.
         - cmd runs cmd.exe /d /c and preserves native exit codes; UNC working directories use pushd.
+        - For ps/ps7, a non-zero $LASTEXITCODE left by the command (e.g. `cmd /c "exit 5"`) is
+          propagated as the process exit code, so the reported [Exit code: N] is the real native code
+          rather than PowerShell's generic 1. End the command with the native command (or
+          `exit $LASTEXITCODE`) for an exact code; commands ending with `exit N` keep that code.
         - Foreground calls wait up to the MCP tool timeout (env WINREMOTE_MCP_TOOL_TIMEOUT_MS, default
           59s); if it expires, the command keeps running in the background and the response includes
           its task id. Command timeouts (the timeout argument) kill the process tree and raise a
@@ -1069,7 +1075,7 @@ def Shell(
             if kind != "ps":
                 raise ToolError("Shell error: utf8_defaults is only supported for PowerShell backends (ps, ps7)")
             _require_ps_utf8_defaults_support(executable)
-        workdir = _resolve_shell_working_directory(working_directory, cwd)
+        workdir = _resolve_shell_working_directory(cwd)
         effective_timeout = _effective_shell_timeout(timeout, background)
         args, run_cwd = _build_shell_invocation(kind, executable, command, workdir, utf8_defaults=utf8_defaults)
     except ToolError:

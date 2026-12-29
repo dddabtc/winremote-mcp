@@ -56,7 +56,7 @@ class FakeProc:
         self._wait_delay = 0.0
 
 
-def _call_tool(tool_name, **kwargs):
+def _call_tool(tool_name, *args, **kwargs):
     from winremote import __main__
 
     tools = {
@@ -67,7 +67,7 @@ def _call_tool(tool_name, **kwargs):
         "Scrape": __main__.Scrape,
         "Shell": __main__.Shell,
     }
-    return tools[tool_name](**kwargs)
+    return tools[tool_name](*args, **kwargs)
 
 
 def _task_id(result: str) -> str:
@@ -277,6 +277,8 @@ class TestShell:
 
     @patch("winremote.__main__._spawn_shell_process")
     def test_shell_ps_backend_args_and_encoded_command(self, mock_spawn, monkeypatch, tmp_path):
+        from winremote import __main__
+
         monkeypatch.setenv("TEMP", str(tmp_path))
         mock_spawn.return_value = FakeProc(stdout=b"ok\r\n")
         cmd = "Write-Output \"hello world\"; Write-Output 'привет'"
@@ -286,7 +288,7 @@ class TestShell:
         assert argv[0] == "powershell"
         assert argv[1:6] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
         assert argv[6] == "-EncodedCommand"
-        assert base64.b64decode(argv[7]).decode("utf-16-le") == cmd
+        assert base64.b64decode(argv[7]).decode("utf-16-le") == cmd + __main__._PS_EXIT_CODE_POSTLUDE
         assert "-Command" not in argv
         assert mock_spawn.call_args.args[1] == str(tmp_path)
 
@@ -312,23 +314,29 @@ class TestShell:
         assert "quoted" in result
 
     @patch("winremote.__main__._spawn_shell_process")
-    def test_shell_working_directory_and_cwd_alias(self, mock_spawn, tmp_path):
+    def test_shell_cwd(self, mock_spawn, tmp_path):
         mock_spawn.return_value = FakeProc()
         wd = tmp_path / "work"
         wd.mkdir()
-        legacy = tmp_path / "legacy"
-        legacy.mkdir()
-        _call_tool("Shell", command="pwd", working_directory=str(wd))
+        _call_tool("Shell", command="pwd", cwd=str(wd))
         assert mock_spawn.call_args.args[1] == str(wd)
-        _call_tool("Shell", command="pwd", cwd=str(legacy))
-        assert mock_spawn.call_args.args[1] == str(legacy)
-        _call_tool("Shell", command="pwd", working_directory=str(wd), cwd=str(legacy))
+        # positional cwd also works (3rd argument, where working_directory used to be)
+        _call_tool("Shell", "pwd", None, str(wd))
         assert mock_spawn.call_args.args[1] == str(wd)
 
-    def test_shell_bad_working_directory(self, tmp_path):
+    def test_shell_has_single_cwd_parameter(self):
+        import inspect
+
+        from winremote.__main__ import Shell
+
+        params = inspect.signature(Shell).parameters
+        assert "cwd" in params
+        assert "working_directory" not in params
+
+    def test_shell_bad_cwd(self, tmp_path):
         missing = str(tmp_path / "nope")
-        with pytest.raises(ToolError, match="working_directory not found or not a directory"):
-            _call_tool("Shell", command="pwd", working_directory=missing)
+        with pytest.raises(ToolError, match="cwd not found or not a directory"):
+            _call_tool("Shell", command="pwd", cwd=missing)
 
     def test_shell_unknown_backend(self):
         with pytest.raises(ToolError, match="unknown backend"):
@@ -428,7 +436,7 @@ class TestShell:
             "Get-Content:Encoding",
         ):
             assert f"$PSDefaultParameterValues['{key}']='utf8'" in encoded
-        assert encoded.endswith("Write-Output 1")
+        assert encoded.endswith("Write-Output 1" + __main__._PS_EXIT_CODE_POSTLUDE)
 
     @patch("winremote.__main__._spawn_shell_process")
     def test_shell_utf8_defaults_ps7(self, mock_spawn, monkeypatch, tmp_path):
@@ -587,19 +595,19 @@ class TestShellHelpers:
         assert _decode_ps_stderr(b"") == ""
         assert _decode_ps_stderr(None) == ""
 
-    def test_default_working_directory_is_temp(self, monkeypatch, tmp_path):
+    def test_default_shell_cwd_is_temp(self, monkeypatch, tmp_path):
         from winremote.__main__ import _resolve_shell_working_directory
 
         monkeypatch.setenv("TEMP", str(tmp_path))
-        assert _resolve_shell_working_directory("", "") == str(tmp_path)
+        assert _resolve_shell_working_directory("") == str(tmp_path)
 
-    def test_resolve_working_directory_expands_vars(self, monkeypatch, tmp_path):
+    def test_resolve_shell_cwd_expands_vars(self, monkeypatch, tmp_path):
         from winremote.__main__ import _resolve_shell_working_directory
 
         target = tmp_path / "sub"
         target.mkdir()
         monkeypatch.setenv("MY_SHELL_DIR", str(target))
-        assert _resolve_shell_working_directory("$MY_SHELL_DIR", "") == str(target)
+        assert _resolve_shell_working_directory("$MY_SHELL_DIR") == str(target)
 
     def test_first_shell_executable_windows_missing(self, monkeypatch):
         from winremote import __main__
@@ -683,3 +691,56 @@ class TestApp:
     def test_app_unknown_action(self):
         with pytest.raises(ToolError, match="Unknown action"):
             _call_tool("App", action="unknown")
+
+
+class TestShellExitCode:
+    @patch("winremote.__main__._spawn_shell_process")
+    def test_ps_native_exit_code_propagated_via_postlude(self, mock_spawn, monkeypatch, tmp_path):
+        from winremote import __main__
+
+        monkeypatch.setenv("TEMP", str(tmp_path))
+        mock_spawn.return_value = FakeProc(stdout=b"hi\r\n", returncode=5)
+        cmd = 'cmd /c "echo hi & exit 5"'
+        result = _call_tool("Shell", command=cmd)
+        tid = _task_id(result)
+        assert "hi" in result and "[Exit code: 5]" in result
+        encoded = base64.b64decode(mock_spawn.call_args.args[0][7]).decode("utf-16-le")
+        assert encoded.endswith(cmd + __main__._PS_EXIT_CODE_POSTLUDE)
+        assert "$LASTEXITCODE" in encoded
+        info = _status(tid)
+        assert info["status"] == "failed" and info["exit_code"] == 5
+
+    @patch("winremote.__main__._spawn_shell_process")
+    def test_ps_postlude_is_noop_for_success(self, mock_spawn, monkeypatch, tmp_path):
+        from winremote import __main__
+
+        monkeypatch.setenv("TEMP", str(tmp_path))
+        mock_spawn.return_value = FakeProc(stdout=b"ok\r\n", returncode=0)
+        result = _call_tool("Shell", command="Write-Output ok")
+        assert "ok" in result and "[Exit code" not in result
+        assert (
+            base64.b64decode(mock_spawn.call_args.args[0][7])
+            .decode("utf-16-le")
+            .endswith("Write-Output ok" + __main__._PS_EXIT_CODE_POSTLUDE)
+        )
+        assert _status(_task_id(result))["status"] == "completed"
+
+    @patch("winremote.__main__._spawn_shell_process")
+    def test_cmd_native_exit_code_unchanged(self, mock_spawn, monkeypatch, tmp_path):
+        monkeypatch.setenv("TEMP", str(tmp_path))
+        mock_spawn.return_value = FakeProc(stdout=b"hi\r\n", returncode=5)
+        result = _call_tool("Shell", command="echo hi & exit 5", backend="cmd")
+        assert "hi" in result and "[Exit code: 5]" in result
+        assert isinstance(mock_spawn.call_args.args[0], str)
+        assert "$LASTEXITCODE" not in mock_spawn.call_args.args[0]
+
+    def test_build_ps_invocation_prelude_plus_postlude(self, monkeypatch, tmp_path):
+        from winremote import __main__
+
+        monkeypatch.setenv("TEMP", str(tmp_path))
+        args, _ = __main__._build_shell_invocation(
+            "ps", "powershell.exe", "Write-Output 1", str(tmp_path), utf8_defaults=True
+        )
+        decoded = base64.b64decode(args[-1]).decode("utf-16-le")
+        assert decoded.startswith(__main__._PS_UTF8_DEFAULTS_PRELUDE)
+        assert decoded.endswith("Write-Output 1" + __main__._PS_EXIT_CODE_POSTLUDE)
