@@ -115,11 +115,17 @@ Launch, focus, or resize applications.
 
 ## File Operations
 
+**Path resolution:** relative paths in file tools resolve against `%TEMP%` (the same
+default working directory as Shell), **not** the server process cwd; absolute paths
+are recommended. `~` and environment variables (`%VAR%` / `$VAR`) are expanded.
+File-tool errors include the resolved path and an actionable hint (e.g. an example
+absolute Windows path); missing/non-directory paths raise a `ToolError`.
+
 ### FileRead
 Read text file contents (or base64 for binary files).
 
 **Parameters:**
-- `path` (str): File path
+- `path` (str): File path (absolute recommended; relative paths resolve against `%TEMP%`)
 - `encoding` (str): Text encoding, default "utf-8"; use "binary" for base64 output
 - `offset` (int): Lines to skip in text mode (0 = start), or byte offset in binary mode, default 0
 - `limit` (int): Max lines to return in text mode (0 = all), or max bytes in binary mode, default 0
@@ -131,29 +137,43 @@ With `offset`/`limit`, text output starts with `[lines N-M of T]` and ends with 
 Write content to a file (text; parent directories are created).
 
 **Parameters:**
-- `path` (str): File path
+- `path` (str): File path (absolute recommended; relative paths resolve against `%TEMP%`); `~`/env vars expanded
 - `content` (str): Content to write
 - `encoding` (str): Text encoding, default "utf-8"
 - `append` (bool): Append to file, default false
 - `newline` (str): Line ending control: "" = content as-is (default), "lf" = `\n`, "crlf" = `\r\n`, "native" = OS line ending
 
 ### FileList
-List directory contents with size and modification date.
+List directory contents with size and modification date, with filtering,
+sorting and pagination (so large directories don't flood the output).
 
 **Parameters:**
-- `path` (str): Directory path, default "."
+- `path` (str): Directory path, default "." (relative paths resolve against `%TEMP%`; absolute recommended)
 - `show_hidden` (bool): Include dot-prefixed hidden entries, default false
 - `recursive` (bool): Include subdirectories recursively, default false
 - `full_paths` (bool): Show full paths instead of names, default true
+- `limit` (int): Max entries to show, default **100** (`0` = all)
+- `offset` (int): Entries to skip after filtering/sorting, default 0
+- `sort_by` (str): `"name"` (default), `"mtime"`, or `"size"`
+- `newest_first` (bool): Reverse the sort order — mtime: newest first, size: largest first, name: reverse alphabetical (default false)
+- `pattern` (str): Case-insensitive filter — glob (`*`, `?`, `[...]`) against entry name (and relative path when it contains `/` or `\`), or plain substring; e.g. `*.log`, `report*`, `sub/*.txt`
+
+Output starts with a metadata line
+`[dir: ...; entries: N; showing A-B of N; sort=...; scope=...; pattern=...]`,
+then a table. When more entries remain, a footer
+`[... K more; next offset=...]` is appended. `offset` past the end returns a
+hint (`use offset 0..N-1`). Empty directories return `Directory is empty.`;
+missing/non-directory paths raise a `ToolError` with the resolved path and an
+absolute-path hint.
 
 ### FileSearch
 Search for files by glob pattern.
 
 **Parameters:**
 - `pattern` (str): Glob pattern (e.g., "*.py", "report*")
-- `path` (str): Search root directory, default "."
+- `path` (str): Search root directory, default "." (relative paths resolve against `%TEMP%`; absolute recommended)
 - `recursive` (bool): Search subdirectories, default false (opt-in; output states the scope)
-- `limit` (int): Max results to list, default 50
+- `limit` (int): Max results to list, default 50 (`0` = all)
 
 ### FileDownload
 Download file as base64 (for binary files).
