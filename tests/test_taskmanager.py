@@ -203,3 +203,103 @@ class TestManagedTaskPrimitives:
         assert normalize_task_id("[task:abc123] hello") == "abc123"
         assert normalize_task_id("task:abc123") == "abc123"
         assert normalize_task_id("abc123") == "abc123"
+
+
+class TestTaskOutputAndDurationFormat:
+    def test_to_dict_duration_units_and_ms(self):
+        tm = TaskManager()
+        task = tm.create_task("Wait")
+        info = task.to_dict()
+        assert info["duration"] is None
+        assert info["duration_ms"] is None
+        task.started_at = 100.0
+        task.completed_at = 101.49
+        info = task.to_dict()
+        assert info["duration"] == "1.49s"
+        assert info["duration_ms"] == 1490
+        task.completed_at = 100.004
+        info = task.to_dict()
+        assert info["duration"] == "4ms"
+        assert info["duration_ms"] == 4
+        task.completed_at = 165.24
+        info = task.to_dict()
+        assert info["duration"] == "65.24s"
+        assert info["duration_ms"] == 65240
+
+    def test_non_managed_string_result_output(self):
+        tm = TaskManager()
+
+        def my_tool():
+            return "alpha\nbeta"
+
+        wrapped = tm.wrap_sync_tool("ListProcesses", my_tool)
+        result = wrapped()
+        assert "task:" in result
+        task = tm.get_task_model(result.split("]")[0].replace("[task:", ""))
+        assert task is not None
+        info = task.to_dict()
+        assert info["tool_name"] == "ListProcesses"
+        assert info["status"] == "completed"
+        assert info["output"] == "alpha\nbeta"
+        assert info["images"] == 0
+        assert info["output_truncated"] is False
+        assert info["duration"] is not None and (info["duration"].endswith("ms") or info["duration"].endswith("s"))
+
+    def test_non_managed_image_text_result_output(self):
+        tm = TaskManager()
+
+        class FakeImage:
+            data = "base64data"
+            mimeType = "image/jpeg"
+
+        class FakeText:
+            text = "**Screenshot:** summary"
+
+        def snap():
+            return [FakeImage(), FakeText()]
+
+        wrapped = tm.wrap_sync_tool("Snapshot", snap)
+        result = wrapped()
+        assert isinstance(result, list)
+        tasks = [t for t in tm.list_tasks() if t["tool_name"] == "Snapshot"]
+        info = tasks[0]
+        assert info["output"] == "[image: image/jpeg]\n**Screenshot:** summary"
+        assert info["images"] == 1
+        assert info["output_truncated"] is False
+        assert "base64data" not in info["output"]
+
+    def test_non_managed_output_truncated_at_100kb(self):
+        tm = TaskManager()
+
+        def huge():
+            return "x" * 100_005
+
+        wrapped = tm.wrap_sync_tool("FileRead", huge)
+        wrapped()
+        info = tm.list_tasks()[0]
+        assert info["output_truncated"] is True
+        assert info["output"].endswith("\n[... truncated at 100KB]")
+        assert len(info["output"]) == 100_000 + len("\n[... truncated at 100KB]")
+
+    def test_get_task_status_json_for_snapshot_has_output_and_units(self):
+        import json
+        import time
+
+        from winremote import __main__
+        from winremote.taskmanager import TaskStatus
+        from winremote.taskmanager import manager as global_manager
+
+        task = global_manager.create_task("Snapshot")
+        task.status = TaskStatus.COMPLETED
+        task.started_at = time.time() - 0.15
+        task.completed_at = task.started_at + 0.15
+        task.output = "**Screenshot:** summary"
+        task.images = 1
+        info = json.loads(__main__.GetTaskStatus(task.task_id))
+        assert info["tool_name"] == "Snapshot"
+        assert info["status"] == "completed"
+        assert info["duration"] == "150ms"
+        assert info["duration_ms"] == 150
+        assert info["output"] == "**Screenshot:** summary"
+        assert info["images"] == 1
+        assert info["output_truncated"] is False

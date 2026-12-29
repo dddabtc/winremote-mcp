@@ -69,9 +69,10 @@ For long-running commands use `Shell(..., background=true)`; it returns immediat
 with a task ID (`[task:<id>] started in background ...`). The default command
 timeout in background mode is 90 s (`timeout=0` disables it).
 
-- `GetTaskStatus(task_id)` — status plus `exit_code`, `stdout`, `stderr` (also
-  accepts `task:<id>` / `[task:<id>] ...`; partial output is available while
-  running).
+- `GetTaskStatus(task_id)` — JSON status, `duration` with units (`1.49s`/`12ms`) and
+  `duration_ms`; Shell tasks expose `exit_code`/`stdout`/`stderr`, other tools expose
+  `output`/`images`/`output_truncated` (also accepts `task:<id>` / `[task:<id>] ...`;
+  partial Shell output is available while running).
 - `CancelTask(task_id)` — stops a running Shell task (kills the process tree) or
   cancels a pending (queued) one.
 - `GetRunningTasks()` — lists pending/running tasks with PID and command.

@@ -681,15 +681,15 @@ def _resolve_shell_backend(backend: str) -> tuple[str, str]:
 
 
 def _default_shell_working_directory() -> str:
-    """Return the default working directory: the server user's temp/AppData temp folder."""
+    """Return the default working directory: AppData temp (%LOCALAPPDATA%\\Temp), with %TEMP%/%TMP% fallback."""
     candidates = []
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(os.path.join(local, "Temp"))
     for key in ("TEMP", "TMP"):
         value = os.environ.get(key)
         if value:
             candidates.append(value)
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        candidates.append(os.path.join(local, "Temp"))
     candidates.append(tempfile.gettempdir())
     for raw in candidates:
         path = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
@@ -1043,8 +1043,8 @@ def Shell(
         command: Command to execute (PowerShell syntax for ps/ps7, cmd.exe syntax for cmd).
         timeout: Command execution timeout in seconds. Default: 30 for foreground calls, 90 for
             background calls. Use 0 for no command timeout. Queue/slot wait is not counted.
-        cwd: Working directory to run in. Defaults to the server user's temp folder
-            (%TEMP%, usually %LOCALAPPDATA%\\Temp).
+        cwd: Working directory to run in. Defaults to AppData temp
+            (%LOCALAPPDATA%\\Temp; falls back to %TEMP%/%TMP% if unavailable).
         backend: Shell backend: "ps" (Windows PowerShell 5.1, default), "ps7" (PowerShell 7 / pwsh),
             or "cmd" (cmd.exe).
         utf8_defaults: When True, make PowerShell file cmdlets and redirections default to UTF-8
@@ -2245,7 +2245,9 @@ def GetTaskStatus(task_id: str = "") -> str:
 
     Args:
         task_id: If provided, get status of this task (raw id, "task:<id>" or "[task:<id>] ...").
-            For completed Shell tasks the JSON includes status, exit_code, stdout and stderr.
+            JSON includes status, human-readable duration ("1.49s"/"12ms") + duration_ms,
+            and output fields: Shell tasks have exit_code/stdout/stderr (plus command/backend/pid);
+            other tools have output/images/output_truncated.
             If empty, list recent tasks.
     """
     import json
@@ -2266,7 +2268,7 @@ def GetTaskStatus(task_id: str = "") -> str:
         return "No tasks in history."
     lines = ["Recent tasks:"]
     for t in tasks[:20]:
-        dur = f" ({t['duration']}s)" if t["duration"] is not None else ""
+        dur = f" ({t['duration']})" if t.get("duration") is not None else ""
         err = f" — {t['error']}" if t.get("error") else ""
         cmd = f" — {t['command'][:100]!r}" if t.get("command") else ""
         lines.append(f"  [{t['task_id']}] {t['tool_name']} → {t['status']}{dur}{err}{cmd}")
@@ -2284,7 +2286,7 @@ def GetRunningTasks() -> str:
         return "No active tasks."
     lines = [f"Active tasks ({len(all_active)}):"]
     for t in all_active:
-        dur = f" ({t['duration']}s)" if t["duration"] is not None else ""
+        dur = f" ({t['duration']})" if t.get("duration") is not None else ""
         extra = ""
         if t.get("pid") is not None:
             extra += f" pid={t['pid']}"

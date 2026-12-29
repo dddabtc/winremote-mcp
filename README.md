@@ -276,7 +276,7 @@ For older release notes, see the full [CHANGELOG](CHANGELOG.md).
 
 - **Desktop Control** — Screenshot capture (JPEG compressed, multi-monitor), click, type, scroll, keyboard shortcuts
 - **Window Management** — Focus windows, minimize-all, launch/resize applications, multi-monitor support
-- **Remote Shell Access** — execute commands via Windows PowerShell 5.1 (`ps`), PowerShell 7 (`ps7`), or `cmd.exe` (`cmd`); default working directory `%TEMP%`; background tasks with status/stop and partial-output-safe timeouts
+- **Remote Shell Access** — execute commands via Windows PowerShell 5.1 (`ps`), PowerShell 7 (`ps7`), or `cmd.exe` (`cmd`); default working directory AppData temp (`%LOCALAPPDATA%\Temp`); background tasks with status/stop and partial-output-safe timeouts
 - **File Operations** — Read, write, list, search files; binary transfer via base64 encoding
 - **System Administration** — Windows Registry access, service management, scheduled tasks, process control
 - **Network Tools** — Ping hosts, check TCP ports, monitor network connections
@@ -536,7 +536,7 @@ See [SECURITY.md](SECURITY.md) for the full security guide.
 | MinimizeAll | Show desktop (Win+D) |
 | App | Launch/switch/resize applications |
 | **System** | |
-| Shell | Execute commands via PowerShell 5.1 (`ps`), PowerShell 7 (`ps7`), or cmd.exe (`cmd`); default cwd `%TEMP%`, background tasks, tool timeout (`59s` default) |
+| Shell | Execute commands via PowerShell 5.1 (`ps`), PowerShell 7 (`ps7`), or cmd.exe (`cmd`); default cwd AppData temp (`%LOCALAPPDATA%\Temp`), background tasks, tool timeout (`59s` default) |
 | GetClipboard | Read clipboard |
 | SetClipboard | Write clipboard |
 | ListProcesses | Process list with CPU/memory |

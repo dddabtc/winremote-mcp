@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import re
@@ -18,6 +19,51 @@ from typing import Any, Callable, Mapping
 from fastmcp.exceptions import ToolError
 
 logger = logging.getLogger("winremote.taskmanager")
+
+_TASK_OUTPUT_MAX_CHARS = 100_000
+
+
+def _format_duration(seconds: float | None) -> str | None:
+    """Human-readable duration with units (ms under 1s, seconds above)."""
+    if seconds is None:
+        return None
+    ms = max(0, int(round(seconds * 1000)))
+    if ms < 1000:
+        return f"{ms}ms"
+    return f"{seconds:.2f}s"
+
+
+def _serialize_task_result(result: Any) -> tuple[str, int, bool]:
+    """Turn a non-Shell tool result into (text output, image count, truncated)."""
+    images = 0
+    parts: list[str] = []
+    if result is None:
+        text = ""
+    elif isinstance(result, str):
+        text = result
+    elif isinstance(result, (list, tuple)):
+        for item in result:
+            item_text = getattr(item, "text", None)
+            if isinstance(item_text, str):
+                parts.append(item_text)
+            elif hasattr(item, "data"):
+                images += 1
+                mime = getattr(item, "mime_type", None) or getattr(item, "mimeType", None) or "image"
+                parts.append(f"[image: {mime}]")
+            else:
+                parts.append(str(item))
+        text = "\n".join(parts)
+    elif isinstance(result, dict):
+        try:
+            text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+        except Exception:
+            text = str(result)
+    else:
+        text = str(result)
+    truncated = len(text) > _TASK_OUTPUT_MAX_CHARS
+    if truncated:
+        text = text[:_TASK_OUTPUT_MAX_CHARS] + "\n[... truncated at 100KB]"
+    return text, images, truncated
 
 
 class TaskStatus(str, Enum):
@@ -184,6 +230,9 @@ class TaskInfo:
     exit_code: int | None = None
     stdout: str = ""
     stderr: str = ""
+    output: str = ""
+    images: int = 0
+    output_truncated: bool = False
     enc_hint: str | None = None
     raw_stdout: bytearray = field(default_factory=bytearray, repr=False)
     raw_stderr: bytearray = field(default_factory=bytearray, repr=False)
@@ -201,6 +250,14 @@ class TaskInfo:
         end = self.completed_at or time.time()
         return round(end - self.started_at, 2)
 
+    @property
+    def duration_seconds(self) -> float | None:
+        """Raw duration in seconds (for ms-precision formatting)."""
+        if self.started_at is None:
+            return None
+        end = self.completed_at or time.time()
+        return max(0.0, end - self.started_at)
+
     def cancel(self) -> bool:
         """Request cancellation."""
         if self.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
@@ -215,12 +272,14 @@ class TaskInfo:
         return self._cancel_event.is_set()
 
     def to_dict(self) -> dict:
+        elapsed = self.duration_seconds
         data = {
             "task_id": self.task_id,
             "tool_name": self.tool_name,
             "category": self.category.value,
             "status": self.status.value,
-            "duration": self.duration,
+            "duration": _format_duration(elapsed),
+            "duration_ms": int(round(elapsed * 1000)) if elapsed is not None else None,
             "error": self.error,
         }
         if self.managed:
@@ -233,6 +292,14 @@ class TaskInfo:
                     "exit_code": self.exit_code,
                     "stdout": self.stdout,
                     "stderr": self.stderr,
+                }
+            )
+        else:
+            data.update(
+                {
+                    "output": self.output,
+                    "images": self.images,
+                    "output_truncated": self.output_truncated,
                 }
             )
         return data
@@ -479,6 +546,8 @@ class TaskManager:
                 if task.is_cancelled:
                     return f"[task:{task.task_id}] Cancelled during execution"
 
+                if not task.managed:
+                    task.output, task.images, task.output_truncated = _serialize_task_result(result)
                 task.status = TaskStatus.COMPLETED
                 task.completed_at = time.time()
 

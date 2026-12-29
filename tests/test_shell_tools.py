@@ -595,9 +595,22 @@ class TestShellHelpers:
         assert _decode_ps_stderr(b"") == ""
         assert _decode_ps_stderr(None) == ""
 
-    def test_default_shell_cwd_is_temp(self, monkeypatch, tmp_path):
+    def test_default_shell_cwd_prefers_appdata_temp(self, monkeypatch, tmp_path):
         from winremote.__main__ import _resolve_shell_working_directory
 
+        appdata = tmp_path / "AppData" / "Local"
+        (appdata / "Temp").mkdir(parents=True)
+        other = tmp_path / "other"
+        other.mkdir()
+        monkeypatch.setenv("LOCALAPPDATA", str(appdata))
+        monkeypatch.setenv("TEMP", str(other))
+        monkeypatch.setenv("TMP", str(other))
+        assert _resolve_shell_working_directory("") == str(appdata / "Temp")
+
+    def test_default_shell_cwd_falls_back_to_temp(self, monkeypatch, tmp_path):
+        from winremote.__main__ import _resolve_shell_working_directory
+
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
         monkeypatch.setenv("TEMP", str(tmp_path))
         assert _resolve_shell_working_directory("") == str(tmp_path)
 
