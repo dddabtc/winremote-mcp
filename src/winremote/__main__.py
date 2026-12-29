@@ -921,29 +921,66 @@ def Scrape(url: str) -> str:
         openWorldHint=False,
     )
 )
-def FileRead(path: str, encoding: str = "utf-8") -> str:
+def FileRead(path: str, encoding: str = "utf-8", offset: int = 0, limit: int = 0) -> str:
     """Read file content. Returns base64 for binary files.
 
     Args:
         path: File path.
         encoding: Text encoding (default utf-8). Use 'binary' for base64 output.
+        offset: Text mode: number of lines to skip (0 = start). Binary mode: byte offset.
+        limit: Text mode: max lines to return (0 = all). Binary mode: max bytes (0 = all).
     """
     try:
         p = Path(path)
         if not p.exists():
             raise ToolError(f"File not found: {path}")
+        offset = max(0, int(offset))
+        limit = max(0, int(limit))
         if encoding == "binary":
             data = p.read_bytes()
+            if offset or limit:
+                end = offset + limit if limit else None
+                data = data[offset:end]
             return base64.b64encode(data).decode()
-        else:
-            text = p.read_text(encoding=encoding, errors="replace")
+        text = p.read_text(encoding=encoding, errors="replace")
+        if not offset and not limit:
             if len(text) > 100000:
                 text = text[:100000] + "\n\n[... truncated at 100KB]"
             return text
+        lines = text.splitlines(keepends=True)
+        total = len(lines)
+        if total == 0:
+            return "[empty file]"
+        if offset >= total:
+            return f"[offset {offset} is past end of file ({total} lines)]"
+        end = total if not limit else min(total, offset + limit)
+        selected = "".join(lines[offset:end])
+        if len(selected) > 100000:
+            selected = selected[:100000] + "\n\n[... truncated at 100KB]"
+        result = f"[lines {offset + 1}-{end} of {total}]\n{selected}"
+        if end < total:
+            if not result.endswith(("\n", "\r")):
+                result += "\n"
+            result += f"[... {total - end} more lines; next offset={end}]"
+        return result
     except ToolError:
         raise
     except Exception as e:
         raise ToolError(f"FileRead error: {e}") from e
+
+
+def _resolve_newline(value: str | None) -> str | None:
+    """Map a newline mode to its terminator (None = keep content as-is)."""
+    key = "" if value is None else str(value)
+    if key == "":
+        return None
+    if key in ("\n", "lf", "unix"):
+        return "\n"
+    if key in ("\r\n", "crlf", "windows"):
+        return "\r\n"
+    if key in ("native", "os"):
+        return os.linesep
+    raise ToolError(f"invalid newline mode {value!r}; use '', 'lf', 'crlf', or 'native'")
 
 
 @mcp.tool(
@@ -953,7 +990,13 @@ def FileRead(path: str, encoding: str = "utf-8") -> str:
         openWorldHint=False,
     )
 )
-def FileWrite(path: str, content: str, encoding: str = "utf-8", append: bool | str = False) -> str:
+def FileWrite(
+    path: str,
+    content: str,
+    encoding: str = "utf-8",
+    append: bool | str = False,
+    newline: str = "",
+) -> str:
     """Write content to a file.
 
     Args:
@@ -961,14 +1004,24 @@ def FileWrite(path: str, content: str, encoding: str = "utf-8", append: bool | s
         content: Content to write.
         encoding: Text encoding (default utf-8).
         append: Append instead of overwrite.
+        newline: Line endings: "" = content as-is (default), "lf" = \\n,
+            "crlf" = \\r\\n, "native" = os.linesep.
     """
     try:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         mode = "a" if _tobool(append) else "w"
-        with open(p, mode, encoding=encoding) as f:
-            f.write(content)
+        text = content
+        target = _resolve_newline(newline)
+        if target is not None:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            if target != "\n":
+                text = text.replace("\n", target)
+        with open(p, mode, encoding=encoding, newline="") as f:
+            f.write(text)
         return f"Written {len(content)} chars to {path}"
+    except ToolError:
+        raise
     except Exception as e:
         raise ToolError(f"FileWrite error: {e}") from e
 
@@ -980,12 +1033,19 @@ def FileWrite(path: str, content: str, encoding: str = "utf-8", append: bool | s
         openWorldHint=False,
     )
 )
-def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
+def FileList(
+    path: str = ".",
+    show_hidden: bool | str = False,
+    recursive: bool | str = False,
+    full_paths: bool | str = True,
+) -> str:
     """List directory contents with size and modification date.
 
     Args:
         path: Directory path.
         show_hidden: Include hidden files/folders.
+        recursive: Recurse into subdirectories (default false).
+        full_paths: Show full paths instead of names (default true).
     """
     try:
         from tabulate import tabulate
@@ -994,11 +1054,18 @@ def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
         if not p.is_dir():
             return f"Not a directory: {path}"
 
+        show_hidden_flag = _tobool(show_hidden)
+        full_paths_flag = _tobool(full_paths)
+        if _tobool(recursive):
+            items = sorted(p.rglob("*"))
+            if not show_hidden_flag:
+                items = [i for i in items if not any(part.startswith(".") for part in i.relative_to(p).parts)]
+        else:
+            items = [i for i in sorted(p.iterdir()) if show_hidden_flag or not i.name.startswith(".")]
+
         rows = []
-        for item in sorted(p.iterdir()):
-            name = item.name
-            if not _tobool(show_hidden) and name.startswith("."):
-                continue
+        for item in items:
+            name = str(item) if full_paths_flag else str(item.relative_to(p))
             try:
                 stat = item.stat()
                 size = stat.st_size
@@ -1018,7 +1085,8 @@ def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
 
         if not rows:
             return "Directory is empty."
-        return tabulate(rows, headers=["Type", "Name", "Size", "Modified"], tablefmt="simple")
+        header = "Path" if full_paths_flag else "Name"
+        return tabulate(rows, headers=["Type", header, "Size", "Modified"], tablefmt="simple")
     except Exception as e:
         raise ToolError(f"FileList error: {e}") from e
 
@@ -1030,24 +1098,24 @@ def FileList(path: str = ".", show_hidden: bool | str = False) -> str:
         openWorldHint=False,
     )
 )
-def FileSearch(pattern: str, path: str = ".", recursive: bool | str = True, limit: int = 50) -> str:
+def FileSearch(pattern: str, path: str = ".", recursive: bool | str = False, limit: int = 50) -> str:
     """Search files by name pattern.
 
     Args:
         pattern: Glob pattern (e.g. '*.py', 'report*').
         path: Root directory to search.
-        recursive: Search subdirectories.
+        recursive: Search subdirectories (default false; opt-in).
         limit: Max results.
     """
     try:
         p = Path(path)
-        if _tobool(recursive):
-            matches = list(p.rglob(pattern))
-        else:
-            matches = list(p.glob(pattern))
+        recursive_flag = _tobool(recursive)
+        matches = sorted(p.rglob(pattern) if recursive_flag else p.glob(pattern))
+        scope = "recursive" if recursive_flag else "non-recursive"
 
         if not matches:
-            return f"No files matching '{pattern}' in {path}"
+            hint = "" if recursive_flag else "; pass recursive=true to search subdirectories"
+            return f"No files matching '{pattern}' in {path} ({scope}{hint})"
 
         lines = []
         for m in matches[:limit]:
@@ -1057,11 +1125,8 @@ def FileSearch(pattern: str, path: str = ".", recursive: bool | str = True, limi
             except Exception:
                 lines.append(f"  {m}")
 
-        result = f"Found {len(matches)} files"
-        if len(matches) > limit:
-            result += f" (showing first {limit})"
-        result += ":\n" + "\n".join(lines)
-        return result
+        suffix = f"; showing first {limit}" if len(matches) > limit else ""
+        return f"Found {len(matches)} files ({scope}{suffix}):\n" + "\n".join(lines)
     except Exception as e:
         raise ToolError(f"FileSearch error: {e}") from e
 

@@ -116,36 +116,44 @@ Launch, focus, or resize applications.
 ## File Operations
 
 ### FileRead
-Read text file contents.
+Read text file contents (or base64 for binary files).
 
 **Parameters:**
-- `path` (str): File path (supports environment variables)
-- `encoding` (str): Text encoding, default "utf-8"
+- `path` (str): File path
+- `encoding` (str): Text encoding, default "utf-8"; use "binary" for base64 output
+- `offset` (int): Lines to skip in text mode (0 = start), or byte offset in binary mode, default 0
+- `limit` (int): Max lines to return in text mode (0 = all), or max bytes in binary mode, default 0
+
+With `offset`/`limit`, text output starts with `[lines N-M of T]` and ends with a
+`next offset=...` hint while more lines remain. Plain text reads are still capped at 100KB.
 
 ### FileWrite
-Write content to a file.
+Write content to a file (text; parent directories are created).
 
 **Parameters:**
 - `path` (str): File path
 - `content` (str): Content to write
 - `encoding` (str): Text encoding, default "utf-8"
 - `append` (bool): Append to file, default false
+- `newline` (str): Line ending control: "" = content as-is (default), "lf" = `\n`, "crlf" = `\r\n`, "native" = OS line ending
 
 ### FileList
-List directory contents.
+List directory contents with size and modification date.
 
 **Parameters:**
-- `path` (str): Directory path
-- `pattern` (str, optional): File pattern filter (e.g., "*.txt")
-- `recursive` (bool): Include subdirectories, default false
+- `path` (str): Directory path, default "."
+- `show_hidden` (bool): Include dot-prefixed hidden entries, default false
+- `recursive` (bool): Include subdirectories recursively, default false
+- `full_paths` (bool): Show full paths instead of names, default true
 
 ### FileSearch
-Search for files by name pattern.
+Search for files by glob pattern.
 
 **Parameters:**
-- `path` (str): Search root directory
-- `pattern` (str): File name pattern (supports wildcards)
-- `recursive` (bool): Search subdirectories, default true
+- `pattern` (str): Glob pattern (e.g., "*.py", "report*")
+- `path` (str): Search root directory, default "."
+- `recursive` (bool): Search subdirectories, default false (opt-in; output states the scope)
+- `limit` (int): Max results to list, default 50
 
 ### FileDownload
 Download file as base64 (for binary files).
