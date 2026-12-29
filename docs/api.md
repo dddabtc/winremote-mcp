@@ -120,7 +120,7 @@ Read text file contents.
 
 **Parameters:**
 - `path` (str): File path (supports environment variables)
-- `encoding` (str): Text encoding, default "utf-8"
+- `encoding` (str, optional): Text encoding, default `"utf-8"`; `"auto"` is an alias. With the default/`"auto"`, UTF-8, UTF-16 and UTF-32 BOMs are auto-detected and stripped. Explicit encodings (e.g. `"cp1251"`, `"utf-16-le"`) are used as-is. Use `"binary"` for base64 output (no BOM handling).
 
 ### FileWrite
 Write content to a file.
@@ -165,12 +165,27 @@ Upload file from base64 data.
 ## System Administration
 
 ### Shell
-Execute PowerShell commands.
+Execute a command using the selected Windows shell backend.
 
 **Parameters:**
-- `command` (str): PowerShell command to execute
-- `cwd` (str, optional): Working directory
-- `timeout` (int): Timeout in seconds, default 30
+- `command` (str): Command to execute (PowerShell syntax for `ps`/`ps7`, cmd.exe syntax for `cmd`)
+- `timeout` (int | null, optional): Command execution timeout in seconds. Defaults to **30** for foreground calls and **90** for background calls (`background=true`); `0` means no command timeout. Slot/queue wait is not counted.
+- `cwd` (str, optional): Working directory to run in; defaults to **AppData temp** (`%LOCALAPPDATA%\Temp`; falls back to `%TEMP%`/`%TMP%` if unavailable); `~`/env vars expanded
+- `backend` (str, optional): `ps` (Windows PowerShell 5.1, default), `ps7` (PowerShell 7 / `pwsh`), or `cmd` (`cmd.exe`)
+- `utf8_defaults` (bool, optional): When `true`, PowerShell file cmdlets and redirections default to UTF-8 (`Out-File`, `Set-Content`, `Add-Content`, `Get-Content`) and the **console output code page is switched to UTF-8** (`chcp 65001` + `[Console]::OutputEncoding=[Text.Encoding]::UTF8`), so CJK, emoji and typographic characters (`中文 测试`, `✅`, `—`, `∑ ≈ ± → ✓`) survive on legacy-CP consoles. Default `false` keeps native PowerShell defaults. Requires PowerShell 3.0+ (`ps`/`ps7`); PowerShell 2.0 and `cmd` raise a clear error. Note: the console code page is shared and persists for subsequent Shell calls until changed back.
+- `background` (bool, optional): When `true`, start the command in the background and return immediately with its task ID. Use `GetTaskStatus(task_id)` for status/stdout/stderr and `CancelTask(task_id)` to stop the process tree. Default `false`.
+
+**Notes:**
+- `ps`/`ps7` run with `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass` and pass the command via `-EncodedCommand` (base64 UTF-16LE). Commands that prompt for input (`Read-Host`, etc.) fail under `-NonInteractive`.
+- `ps7` is located by explicit install paths (`C:\Program Files\PowerShell\7\pwsh.exe`, etc.), not `PATH`; it requires PowerShell 7 to be installed. `ps` explicitly resolves native Windows PowerShell 5.1 (`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`).
+- `cmd` runs `cmd.exe /d /c` with a raw command line and preserves native exit codes. UNC working directories are handled with `pushd` (cmd cannot `cd /d` to a UNC path).
+- PowerShell CLIXML progress noise and ANSI escapes are stripped from stderr; errors/warnings are returned as readable text under `[STDERR]`.
+- Encoding: Shell output is decoded from UTF-8 / console code page / CP866 / CP1251 automatically; Windows system-wide UTF-8 is not required. With `utf8_defaults=true`, PowerShell 5.1 writes UTF-8 **with BOM**, PowerShell 7 writes UTF-8 without BOM, and `Get-Content` defaults to UTF-8. PowerShell 2.0 has no `$PSDefaultParameterValues`, so `utf8_defaults=true` fails on PS2.0 (use explicit `-Encoding UTF8` or BOM files); `cmd` output is decoded from its native code page (usually CP866).
+- **Foreground MCP tool timeout:** foreground calls wait up to `WINREMOTE_MCP_TOOL_TIMEOUT_MS` (default 59000 ms, `0` disables). If it expires, the command keeps running and the response is a normal result containing `MCP tool timeout expired after Ns; task id: <id> ...` (plus partial stdout/stderr if available); continue with `GetTaskStatus` / `CancelTask`.
+- **Command timeout / errors:** when the `timeout` argument fires, the process tree is killed and a `ToolError` is raised whose text includes any partial stdout/stderr and `Command timed out after Ns` (no task ID in the error). Unexpected execution errors likewise raise a `ToolError` with partial stdout/stderr.
+- Non-zero exit codes are reported as `[Exit code: N]` in the normal result text (not raised as tool errors); the task status is `failed` with `exit_code` and stored stdout/stderr.
+- **Exit codes with `ps`/`ps7`:** PowerShell normally returns 0/1 for native failures; Shell appends a postlude that propagates a non-zero `$LASTEXITCODE` left by the command (`if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`). So `cmd /c "echo hi & exit 5"` reports `[Exit code: 5]`, not `1`. For an exact code, end the command with the native command or `exit $LASTEXITCODE`; commands ending with `exit N` keep `N`. `cmd` backend returns native codes directly.
+- Background and foreground Shell calls share the SHELL semaphore pool (`CATEGORY_LIMITS_SHELL`, default 10); background tasks queue as `pending` when the pool is full.
 
 ### ListProcesses
 List running processes with resource usage.
@@ -325,24 +340,29 @@ Take screenshot with numbered labels on interactive UI elements.
 ## Task Management
 
 ### GetRunningTasks
-List all currently active tasks.
+List all currently active (running/pending) tasks, including Shell tasks with PID and command.
 
 **Returns:**
-- Task IDs and status for running/pending tasks
-- Task start time and duration
-- Task type and parameters
+- Task IDs and status (`pending` / `running`) for active tasks
+- Duration with units (e.g. `1.49s`, `12ms`)
+- Task type; for Shell also PID and command
 
 ### GetTaskStatus
-Get detailed information about a specific task.
+Get detailed information about a specific task, or list recent tasks when `task_id` is empty.
 
 **Parameters:**
-- `task_id` (str, optional): Task ID to query (empty lists recent tasks)
+- `task_id` (str, optional): Task ID to query; accepts a raw ID, `task:<id>` or `[task:<id>] ...` (empty lists recent tasks).
+
+**Returns (JSON):**
+- Common fields: `task_id`, `tool_name`, `category`, `status` (`pending` / `running` / `completed` / `failed` / `timed_out` / `cancelled`), `duration` (human-readable with units: `"1.49s"`, `"12ms"`, `"0ms"`), `duration_ms` (integer milliseconds; `null` while pending), `error`.
+- For Shell tasks: `command`, `backend`, `background`, `pid`, `exit_code`, `stdout`, `stderr` (stdout/stderr include partial output while running; each stream is capped at 100 KB with a `[... truncated at 100KB]` marker).
+- For other tools (Snapshot, FileRead, ListProcesses, …): `output` (text result; for image+text results, text parts plus `[image: <mime>]` markers — base64 image data is not duplicated), `images` (number of image parts), `output_truncated` (bool; `output` is capped at 100 KB with `[... truncated at 100KB]`). So `GetTaskStatus` for a Snapshot task shows the text summary and image count, not just metadata.
 
 ### CancelTask
-Cancel a running or pending task.
+Stop a running or pending task. For Shell tasks this terminates the process tree (including child processes) and records partial stdout/stderr; pending Shell tasks are cancelled before start. For non-Shell tasks the legacy cancellation flag behaviour is preserved.
 
 **Parameters:**
-- `task_id` (str): Task ID to cancel
+- `task_id` (str): Task ID to stop; accepts a raw ID, `task:<id>` or `[task:<id>] ...`
 
 ## Clipboard Operations
 
